@@ -61,7 +61,7 @@ The commands come from the local plan, not from a conversion of `next_pose`. The
 |---|---|
 | `Valid` | Every stage succeeded. `next_pose` and the commands are usable. |
 | `NoPath` | The global guide or the local plan has no collision-free route. |
-| `StaleSensor` | A checked sensor sample is older than `SENSOR_STALE_TIMEOUT_S`. |
+| `StaleSensor` | A checked fast-sensor sample is older than `SENSOR_STALE_TIMEOUT_S`, or a newly delivered LiDAR sweep is older than `LIDAR_STALE_TIMEOUT_S`. |
 | `PlannerTimeout` | A* or D*-Lite exhausts `GlobalPlannerConfig::max_expansions`, or RRT exhausts `max_nodes`. |
 | `Fault` | Core not initialized, a non-finite pose or sensor time in the future, `teb_config.step_dt` not equal to `snapshot.dt`, an out-of-range configured value, no sweep ever mapped, or any invalid stage input. |
 
@@ -77,10 +77,17 @@ Stage order determines which code wins. Freshness is checked first, so a stale o
 2. If `age` is not finite or `age < 0`, return `Fault`. A negative age means the sample is from the future.
 3. If `age > SENSOR_STALE_TIMEOUT_S`, mark the snapshot stale.
 
-The LiDAR timestamp is checked only when `is_new_sweep` is true. A sweep takes much longer than a control cycle, so the host repeats the latest complete sweep and its original timestamp. Treating that repeat as stale would stop the core between sweeps, so the repeated sweep is not re-age-checked and the map manager is not asked to mark the same beams again.
+The LiDAR timestamp is checked only when `is_new_sweep` is true, and it uses the
+separate `LIDAR_STALE_TIMEOUT_S` threshold. A sweep takes much longer than a
+control cycle, so the host repeats the latest complete sweep and its original
+timestamp; treating that repeat as stale would stop the core between sweeps, so
+the repeated sweep is not re-age-checked and the map manager is not asked to
+mark the same beams again. The 5.5 s LiDAR budget covers a roughly 5 s sweep
+whose timestamp is stamped at the start, while the 1.0 s fast-sensor budget
+still catches a stalled pose, encoder, gyro or steering source.
 [FROM: user approval Q3, `src/core.cpp`]
 
-After the checks, return `StaleSensor` if any checked sensor was stale, otherwise `Valid`. The threshold is `SENSOR_STALE_TIMEOUT_S` (`PH-0005`, 1.0 s).
+After the checks, return `StaleSensor` if any checked sensor was stale, otherwise `Valid`. The thresholds are `SENSOR_STALE_TIMEOUT_S` (`PH-0005`, 1.0 s) and `LIDAR_STALE_TIMEOUT_S` (`PH-0023`, 5.5 s).
 
 > **Note:** With `is_new_sweep == false`, `step()` reuses the map built by the last sweep. If no sweep has been mapped yet, `step()` returns `Fault` rather than planning on caller-initialized cells.
 

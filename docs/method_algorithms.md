@@ -21,7 +21,7 @@ function predict_odometry(snapshot):
     return Valid with (x_next, y_next, theta_next), forward_speed = v
 ```
 
-- `WHEEL_RADIUS_M` is configured as `PH-0009` (0.056 m). The guard rejects zero and negative values.
+- `WHEEL_RADIUS_M` is configured as `PH-0009` (0.055 m). The guard rejects zero and negative values.
 - The midpoint heading halves the yaw change, which gives a second-order position update over one cycle. [ASSUMED: midpoint integration is the standard choice; AGENTS.md does not specify the scheme.]
 - Sign: positive `encoder_rpm` is forward, negative is reverse. [ASSUMED: from odometry header comment.]
 
@@ -100,10 +100,19 @@ when every cell visited by a Bresenham walk has `clearance >= ROBOT_RADIUS_M`.
 There is one physical boundary: the rear-axle-centred `ROBOT_RADIUS_M` circle.
 The old fixed seven-cell search disk is gone.
 
+The global planners cache cell-centre clearance once per plan. `PlannerWorkspace`
+carries two caller-owned arrays: `clearance_robot` for the physical radius and
+`clearance_smooth` for the radius plus `PATH_SMOOTH_MARGIN_M`. A cache entry is
+the exact `map::clearance(cell_centre, radius)` value used by the uncached
+check; the map, goal and configuration cannot change during one `plan()` call.
+The caches are cleared at the start of each plan so a new composed map or an
+override is never observed through a stale entry. TEB keeps its continuous-point
+queries uncached.
+
 ```text
-function line_is_clear(from_cell, to_cell, radius):
+function line_is_clear(from_cell, to_cell, radius, cache):
     for each cell (x, y) on the Bresenham line from_cell -> to_cell:
-        if clearance(cell_centre(x, y), radius) < radius:
+        if cache(x, y, radius) < radius:
             return false
     return true
 ```
@@ -126,7 +135,7 @@ function plan_astar(start, goal, composed_grid):
         mark cur closed
         for each of 8 neighbours n of cur:
             skip if n is closed
-            skip if line_is_clear(cur, n, ROBOT_RADIUS_M) is false
+            skip if line_is_clear(cur, n, ROBOT_RADIUS_M, clearance_robot) is false
             tentative = g[cur] + (1 if orthogonal, sqrt(2) if diagonal)
             if tentative < g[n]:
                 parent[n] = cur; g[n] = tentative; push or decrease-key n
@@ -149,7 +158,7 @@ function smooth_chain(chain):
         next = cur + 1                       # always a valid grid step
         for j from the last cell down to cur + 2:
             if segment(chain[cur], chain[j]) is no longer than PATH_SMOOTH_MAX_SEGMENT_M
-               and line_is_clear(chain[cur], chain[j], clearance radius):
+               and line_is_clear(chain[cur], chain[j], clearance radius, cache):
                 next = j
                 break                        # farthest clear jump wins
         append chain[next] to kept
@@ -206,7 +215,7 @@ function plan_dstar(start, goal, grid):
   index remains the final deterministic tie-break after equal cost and equal
   goal distance.
 - D*-Lite adds a small soft clearance preference to each extracted/shortest-
-  path step: below 0.40 m measured centre clearance, the step cost grows with
+  path step: below 0.45 m measured centre clearance, the step cost grows with
   the deficit. This is path shaping only. It does not change the physical
   `ROBOT_RADIUS_M = 0.30 m` acceptance check, and it removes the near-equal
   route choice that differed between `-O0` and `-O2`/FMA builds. The target and

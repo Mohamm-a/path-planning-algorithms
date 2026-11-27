@@ -45,7 +45,7 @@
   </defs>
 
   <text x="48" y="42" class="h1">ROBOT CORE — VEHICLE TOP VIEW</text>
-  <text x="48" y="66" class="sub">Schematic from the 17 resolved physical values. Body shape, tyre width and track width are illustrative and not configuration parameters.</text>
+  <text x="48" y="66" class="sub">Schematic from the 18 resolved physical values. Body shape, tyre width and track width are illustrative and not configuration parameters.</text>
 
   <!-- MAIN VEHICLE PANEL -->
   <g clip-path="url(#mainClip)">
@@ -95,7 +95,7 @@
 
   <!-- wheel radius -->
   <line x1="400" y1="302" x2="436" y2="302" stroke="#c05621" stroke-width="1.5" marker-end="url(#arrowOrange)"/>
-  <text x="442" y="298" class="small" fill="#c05621">r 0.056 m</text>
+  <text x="442" y="298" class="small" fill="#c05621">r 0.055 m</text>
 
   <!-- encoder -->
   <circle cx="400" cy="458" r="7" fill="none" stroke="#c05621" stroke-width="3"/>
@@ -174,17 +174,18 @@
 
   <!-- CONFIG PANEL -->
   <rect x="840" y="560" width="400" height="300" rx="10" class="panel"/>
-  <text x="860" y="588" class="panelTitle">17 RESOLVED VALUES</text>
+  <text x="860" y="588" class="panelTitle">18 RESOLVED VALUES</text>
   <g class="small">
     <text x="858" y="614">wheelbase</text><text x="970" y="614" font-weight="700">0.245 m</text>
-    <text x="858" y="634">max steer</text><text x="970" y="634" font-weight="700">0.785 rad</text>
-    <text x="858" y="654">max speed</text><text x="970" y="654" font-weight="700">0.5 m/s</text>
+    <text x="858" y="634">max steer</text><text x="970" y="634" font-weight="700">0.39 rad</text>
+    <text x="858" y="654">max speed</text><text x="970" y="654" font-weight="700">0.3 m/s</text>
     <text x="858" y="674">stale timeout</text><text x="970" y="674" font-weight="700">1.0 s</text>
     <text x="858" y="694">inflation</text><text x="970" y="694" font-weight="700">0.05 m</text>
     <text x="858" y="714">map resolution</text><text x="970" y="714" font-weight="700">0.05 m</text>
-    <text x="858" y="734">wheel radius</text><text x="970" y="734" font-weight="700">0.056 m</text>
+    <text x="858" y="734">wheel radius</text><text x="970" y="734" font-weight="700">0.055 m</text>
     <text x="858" y="754">LiDAR x / y</text><text x="970" y="754" font-weight="700">0.275 / 0.0 m</text>
     <text x="858" y="774">LiDAR yaw</text><text x="970" y="774" font-weight="700">0.0 rad</text>
+    <text x="858" y="794">LiDAR stale</text><text x="970" y="794" font-weight="700">5.5 s</text>
 
     <text x="1068" y="614">LiDAR range</text><text x="1174" y="614" font-weight="700">8.0 m</text>
     <text x="1068" y="634">replan period</text><text x="1174" y="634" font-weight="700">0.1 s</text>
@@ -194,8 +195,8 @@
     <text x="1068" y="714">path margin</text><text x="1174" y="714" font-weight="700">0.0 m</text>
     <text x="1068" y="734">max segment</text><text x="1174" y="734" font-weight="700">0.5 m</text>
   </g>
-  <text x="860" y="806" class="tiny">LiDAR x/y share one row, so 16 rows hold all 17 values.</text>
-  <text x="860" y="822" class="tiny">IMU and electronics mounts are not configuration values.</text>
+  <text x="860" y="818" class="tiny">LiDAR x/y share one row, so 17 rows hold all 18 values.</text>
+  <text x="860" y="834" class="tiny">IMU and electronics mounts are not configuration values.</text>
 
   <text x="48" y="910" class="tiny">Not to scale. Geometry from the resolved values. Frame: AGENTS.md §5 (rear-axle origin, +x forward, +y left).</text>
 </svg>

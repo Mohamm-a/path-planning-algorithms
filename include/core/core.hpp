@@ -135,12 +135,13 @@ struct Output {
 inline Status initialize() {
     const bool placeholders_replaced =
         std::isfinite(WHEELBASE_M) && WHEELBASE_M > 0.0 &&
-        std::isfinite(MAX_STEER_RAD) && MAX_STEER_RAD > 0.0 &&
-        std::isfinite(MAX_SPEED_MPS) && MAX_SPEED_MPS > 0.0 &&
-        std::isfinite(SENSOR_STALE_TIMEOUT_S) && SENSOR_STALE_TIMEOUT_S > 0.0 &&
+        std::isfinite(MAX_STEER_RAD) && MAX_STEER_RAD > 0.0F &&
+        std::isfinite(MAX_SPEED_MPS) && MAX_SPEED_MPS > 0.0F &&
+        std::isfinite(SENSOR_STALE_TIMEOUT_S) && SENSOR_STALE_TIMEOUT_S > 0.0F &&
+        std::isfinite(LIDAR_STALE_TIMEOUT_S) && LIDAR_STALE_TIMEOUT_S > 0.0F &&
         std::isfinite(INFLATION_RADIUS_M) && INFLATION_RADIUS_M >= 0.0 &&
         std::isfinite(MAP_RESOLUTION_M) && MAP_RESOLUTION_M > 0.0 &&
-        std::isfinite(WHEEL_RADIUS_M) && WHEEL_RADIUS_M > 0.0 &&
+        std::isfinite(WHEEL_RADIUS_M) && WHEEL_RADIUS_M > 0.0F &&
         std::isfinite(LIDAR_MOUNT_X_M) &&
         std::isfinite(LIDAR_MOUNT_Y_M) &&
         std::isfinite(LIDAR_MOUNT_THETA_RAD) &&

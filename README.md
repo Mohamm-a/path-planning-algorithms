@@ -18,7 +18,7 @@ clearance boundary as TEB.
 ## Build
 
 Requires CMake 3.16+ and a C++17 compiler. Every library is built with
-`-Wall -Wextra -Wpedantic -Werror`.
+`-Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`.
 
 ```bash
 cmake -S . -B build
@@ -83,7 +83,7 @@ target_compile_definitions(core INTERFACE
 > itself) so every translation unit uses the same value. The installed package
 > has no CMake hook for this, so pass overrides when building the core.
 
-`initialize()` validates all 17 configured values and returns `Status::Fault`
+`initialize()` validates all 18 configured values and returns `Status::Fault`
 if any is outside its physical domain. `Core::step()` refuses to run before a
 `Valid` `initialize()`. The approved values are compiled in; override them only
 through a reviewed change.
@@ -102,7 +102,7 @@ must stay valid for the lifetime of the `Core`. `Core` is not copyable.
 | `inflation` | `map::MutableGridMap` | Inflation layer, written each cycle |
 | `composed` | `map::MutableGridMap` | Costmap the planners read, written each cycle |
 | `teb_workspace` | `teb::TebWorkspace` | TEB scratch: four arrays of `2 * horizon_steps` reals, plus `horizon_steps + 1` poses |
-| `workspace` | `global_planner::PlannerWorkspace` | Caller-owned A*, D*-Lite and RRT scratch |
+| `workspace` | `global_planner::PlannerWorkspace` | Caller-owned A*, D*-Lite and RRT scratch, including the two clearance caches |
 | `waypoints` | `global_planner::WaypointBuffer` | Output storage for the global guide |
 
 The four grids must share the same `origin`, `width` and `height`. They must
@@ -118,15 +118,17 @@ buffer; `plan()` and `step()` perform no heap allocation.
 | --- | --- | --- |
 | Each grid (`fixed`, `slam`, `inflation`, `composed`) | `N` cells | `N * sizeof(map::CellState)` (1 byte each) |
 | `PlannerWorkspace` A* arrays (`g_cost`, `parent`, `closed`, `heap`, `heap_slot`) | all five non-null, `capacity >= N` | `N * (sizeof(real) + 3 * sizeof(std::size_t) + sizeof(bool))` |
+| `PlannerWorkspace` clearance caches (`clearance_robot`, `clearance_smooth`) | both non-null and distinct, `capacity >= N` | `2 * N * sizeof(real)` |
 | `PlannerWorkspace::dstar` | all eight arrays non-null, `capacity >= N`; A* `parent` and `heap` are reused for the dirty list and extracted chain | `N * (4 * sizeof(real) + 2 * sizeof(std::size_t) + 2)` |
 | `PlannerWorkspace::rrt` | `capacity >= max_nodes`; the A* `heap` must cover `N` for the smoothed cell chain | `max_nodes * (sizeof(Point2D) + 2 * sizeof(std::size_t))` |
 | `WaypointBuffer` | `capacity >= N` | `N * sizeof(Point2D)` |
 | `teb::TebWorkspace` | four arrays of `2 * horizon_steps` reals, `horizon_steps + 1` poses | `4 * 2 * horizon_steps * sizeof(real) + (horizon_steps + 1) * sizeof(Pose2D)` |
 
-With `real = float`, the A* portion of `PlannerWorkspace` is 17 B per cell on a
-32-bit target and 29 B per cell on a 64-bit host. The D*-Lite and RRT arrays are
+With `real = float`, the A* portion of `PlannerWorkspace` is 25 B per cell on a
+32-bit target and 37 B per cell on a 64-bit host. The D*-Lite and RRT arrays are
 only needed for those planners; filling `PlannerWorkspace` with zeroes and
-leaving them empty is valid for A*. Each of the four grid layers adds one byte
+leaving the nested workspaces empty is valid for A*, provided both clearance
+cache arrays are supplied. Each of the four grid layers adds one byte
 per cell. [FROM: the struct definitions]
 
 `N` is a worst-case bound. A planner path visits each cell at most once. A
@@ -147,7 +149,8 @@ the selected planner only.
   epoch as `timestamp`.
 - `snapshot.is_new_sweep` marks a LiDAR sweep captured since the previous
   cycle. When it is false, the lidar timestamp is not age-checked and the map
-  is not updated. When it is true, the timestamp must be fresh.
+  is not updated. When it is true, the timestamp must be within
+  `LIDAR_STALE_TIMEOUT_S`, which is separate from the fast-sensor timeout.
 - `teb_config.step_dt` must equal `snapshot.dt`. Otherwise `step()` returns
   `Status::Fault`.
 - `Output` always carries `dt`, `timestamp`, `frame_id` (`Frame::Map`) and
@@ -170,7 +173,7 @@ the selected planner only.
 | --- | --- |
 | `Valid` | Stage output is usable |
 | `NoPath` | No collision-free path from the global guide or costmap |
-| `StaleSensor` | A sensor age exceeds `SENSOR_STALE_TIMEOUT_S` (PH-0005) |
+| `StaleSensor` | A checked fast-sensor age exceeds `SENSOR_STALE_TIMEOUT_S` (PH-0005), or a newly delivered LiDAR sweep exceeds `LIDAR_STALE_TIMEOUT_S` (PH-0023) |
 | `PlannerTimeout` | A*/D*-Lite exceeded `max_expansions`, or RRT exhausted `max_nodes` without reaching the goal tolerance |
 | `Fault` | Invalid input, uninitialized core, placeholder guard, or undersized buffer. Also a negative or non-finite sensor age |
 
@@ -191,7 +194,7 @@ There are no silent fallbacks. A non-`Valid` status is always reported.
   unchanged, but this is a D*-Lite-specific shaping assumption. See
   `sim/README.md` for the passing runs.
 - **No version file.** The installed package has no version file yet.
-- **Physical values.** All 17 values are resolved and compiled in. Overriding
+- **Physical values.** All 18 values are resolved and compiled in. Overriding
   them requires a rebuild; `initialize()` rejects out-of-range values.
 
 ## Example
@@ -228,6 +231,8 @@ int main() {
     std::unique_ptr<bool[]> closed(new bool[N * N]());
     std::vector<std::size_t> heap(N * N);
     std::vector<std::size_t> heap_slot(N * N);
+    std::vector<real> clearance_robot(N * N);
+    std::vector<real> clearance_smooth(N * N);
     std::vector<Point2D> waypoints(N * N);
     std::vector<real> teb_x(2 * kHorizon);
     std::vector<real> teb_grad(2 * kHorizon);
@@ -238,7 +243,7 @@ int main() {
     teb::TebConfig teb_cfg{};
     teb_cfg.horizon_steps = kHorizon;
     teb_cfg.step_dt = kDt;
-    teb_cfg.target_speed = 0.5;  // m/s; must not exceed MAX_SPEED_MPS
+    teb_cfg.target_speed = 0.3;  // m/s; must not exceed MAX_SPEED_MPS
     teb_cfg.iterations = 100;
     teb_cfg.step_size = 0.1;
     teb_cfg.fd_epsilon = 1e-6;
@@ -266,6 +271,8 @@ int main() {
     planner_ws.closed = closed.get();
     planner_ws.heap = heap.data();
     planner_ws.heap_slot = heap_slot.data();
+    planner_ws.clearance_robot = clearance_robot.data();
+    planner_ws.clearance_smooth = clearance_smooth.data();
 
     Core core(teb_cfg, planner_cfg,
               map::GridMap{Point2D{kOrigin, kOrigin}, N, N, fixed.data()},

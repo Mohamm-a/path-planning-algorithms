@@ -95,7 +95,10 @@ struct RrtWorkspace {
 // Caller-owned scratch memory for one search (non-owning pointers). The
 // A* fields cover at least `capacity` cells, and capacity must be >= width *
 // height of the grid being planned. D* and RRT use their nested workspaces.
-// A smaller capacity or a null pointer returns Status::Fault.
+// A smaller capacity or a null pointer returns Status::Fault. The two
+// clearance caches memoize exact cell-centre queries for the robot radius and
+// the smoothing radius; each covers `capacity` reals. Both must be distinct
+// caller-owned arrays. They are reset at the start of every plan().
 struct PlannerWorkspace {
     std::size_t capacity;      // cells covered by each A* array below
     real* g_cost;              // cost from start, in cell units
@@ -103,6 +106,8 @@ struct PlannerWorkspace {
     bool* closed;              // expanded flag
     std::size_t* heap;         // open list: binary heap of cell indices
     std::size_t* heap_slot;    // heap position of each cell, or not-in-heap
+    real* clearance_robot;     // exact cell-centre clearance at ROBOT_RADIUS_M
+    real* clearance_smooth;    // exact cell-centre clearance at smooth radius
     DStarWorkspace dstar;      // persistent D*-Lite state
     RrtWorkspace rrt;          // per-call RRT tree
 };

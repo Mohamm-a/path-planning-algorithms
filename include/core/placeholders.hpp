@@ -15,23 +15,35 @@
 #define WHEELBASE_M 0.245
 #endif
 
-// PH-0002: maximum steering angle magnitude. Unit: rad; pi/4.
+// PH-0002: maximum steering angle magnitude. Unit: rad; 0.39 rad is
+// approximately 22 degrees as measured on the car. The literal is kept as
+// supplied by the hardware team; do not replace it with 22*pi/180.
 // Affects: TEB local planner.
 #ifndef MAX_STEER_RAD
-#define MAX_STEER_RAD (3.14159265358979323846 / 4.0)
+#define MAX_STEER_RAD 0.39F
 #endif
 
 // PH-0004: maximum forward speed. Unit: m/s.
 // Affects: TEB local planner (speed box and target-speed check) and no-goal
 // guide length.
 #ifndef MAX_SPEED_MPS
-#define MAX_SPEED_MPS 0.5
+#define MAX_SPEED_MPS 0.3F
 #endif
 
-// PH-0005: age beyond which a sensor reading is stale. Unit: s.
-// Affects: status (StaleSensor). Sweeps are stamped at completion time.
+// PH-0005: age beyond which pose, encoder, gyro and steering readings are
+// stale. Unit: s. The LiDAR has its own, longer timeout (PH-0023), because a
+// complete sweep takes about 5 s.
 #ifndef SENSOR_STALE_TIMEOUT_S
-#define SENSOR_STALE_TIMEOUT_S 1.0
+#define SENSOR_STALE_TIMEOUT_S 1.0F
+#endif
+
+// PH-0023: age beyond which a newly delivered LiDAR sweep is stale. Unit: s.
+// Only checked when is_new_sweep is true. The adapter may stamp the sweep at its
+// start; 5.5 s covers a start-stamped ~5 s sweep. Fast sensors keep the 1.0 s
+// PH-0005 threshold.
+// Affects: status (StaleSensor) and map manager delivery.
+#ifndef LIDAR_STALE_TIMEOUT_S
+#define LIDAR_STALE_TIMEOUT_S 5.5F
 #endif
 
 // PH-0007: obstacle inflation radius. Unit: m. 0.0 means no inflation.
@@ -52,7 +64,7 @@
 // RPM by the combined gearbox and differential ratio [FROM: user correction].
 // Affects: odometry (forward speed).
 #ifndef WHEEL_RADIUS_M
-#define WHEEL_RADIUS_M 0.056
+#define WHEEL_RADIUS_M 0.055F
 #endif
 
 // PH-0010: LiDAR mount x offset in base_link. Unit: m.

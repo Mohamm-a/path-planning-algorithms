@@ -52,9 +52,9 @@ struct MutableGridMap {
 // grid. This is the single clearance definition used by A*, D*-Lite, RRT,
 // smoothing and TEB [FROM: user approval, clearance unification].
 inline real clearance(const GridMap& g, Point2D p, real search_radius) {
-    if (!(kCellResolution_m > 0.0) || g.width == 0 || g.height == 0 ||
+    if (!(kCellResolution_m > real(0)) || g.width == 0 || g.height == 0 ||
         g.cells == nullptr || !std::isfinite(p.x) || !std::isfinite(p.y) ||
-        !std::isfinite(search_radius) || search_radius < 0.0) {
+        !std::isfinite(search_radius) || search_radius < real(0)) {
         return -std::numeric_limits<real>::infinity();
     }
 

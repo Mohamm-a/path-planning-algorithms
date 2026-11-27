@@ -32,24 +32,21 @@ constexpr std::size_t kNoCell = std::numeric_limits<std::size_t>::max();
 constexpr real kDiagonalCost = real(1.4142135623730951);
 
 // D*-Lite-only path shaping: prefer cells with extra wall clearance without
-// changing the physical ROBOT_RADIUS_M check. A 0.10 m soft margin at weight
-// 20 is enough to keep the same safe route under -O0 and -O2/FMA; it does not
-// reject a path that still satisfies the strict 0.30 m check. [ASSUMED]
-constexpr real kDstarClearanceTarget = real(0.40);
-constexpr real kDstarClearanceWeight = real(20.0);
+// changing the physical ROBOT_RADIUS_M check. The 0.45 m target widens the
+// D*-Lite path around the wall corner; it is a soft preference, not a collision
+// boundary, and does not reject a path that still satisfies the strict 0.30 m
+// check [FROM: hardware feedback and user approval, current task].
+constexpr real kDstarClearanceTarget = real(0.45F);
+constexpr real kDstarClearanceWeight = real(20.0F);
+
+real cached_cell_clearance(const map::GridMap& grid, std::size_t cell,
+                           real radius, real* cache, std::size_t capacity);
 
 real dstar_step_cost(const map::GridMap& grid, std::size_t to, bool diagonal,
-                     real radius) {
+                     real radius, real* cache) {
     real cost = diagonal ? kDiagonalCost : real(1);
-    const Point2D centre{
-        grid.origin.x +
-            (static_cast<real>(to % grid.width) + real(0.5)) *
-                map::kCellResolution_m,
-        grid.origin.y +
-            (static_cast<real>(to / grid.width) + real(0.5)) *
-                map::kCellResolution_m,
-    };
-    const real clearance = map::clearance(grid, centre, radius);
+    const real clearance = cached_cell_clearance(
+        grid, to, radius, cache, grid.width * grid.height);
     if (clearance < kDstarClearanceTarget) {
         cost += kDstarClearanceWeight *
                 (kDstarClearanceTarget - clearance);
@@ -70,7 +67,9 @@ bool grid_is_usable(const map::GridMap& grid) {
 bool workspace_is_usable(const PlannerWorkspace& ws, std::size_t cell_count) {
     return ws.capacity >= cell_count && ws.g_cost != nullptr &&
            ws.parent != nullptr && ws.closed != nullptr &&
-           ws.heap != nullptr && ws.heap_slot != nullptr;
+           ws.heap != nullptr && ws.heap_slot != nullptr &&
+           ws.clearance_robot != nullptr && ws.clearance_smooth != nullptr &&
+           ws.clearance_robot != ws.clearance_smooth;
 }
 
 // Returns true when every persistent D*-Lite array covers cell_count cells.
@@ -81,14 +80,20 @@ bool dstar_workspace_is_usable(const PlannerWorkspace& ws,
            ws.heap != nullptr && d.capacity >= cell_count && d.g_cost != nullptr &&
            d.rhs != nullptr && d.key1 != nullptr && d.key2 != nullptr &&
            d.heap != nullptr && d.heap_slot != nullptr &&
-           d.previous_map != nullptr && d.dirty != nullptr;
+           d.previous_map != nullptr && d.dirty != nullptr &&
+           ws.clearance_robot != nullptr && ws.clearance_smooth != nullptr &&
+           ws.clearance_robot != ws.clearance_smooth;
 }
 
 // Returns true when the RRT tree/path arrays cover max_nodes.
-bool rrt_workspace_is_usable(const PlannerWorkspace& ws, std::size_t max_nodes) {
-    return ws.capacity > 0 && ws.heap != nullptr && ws.rrt.capacity >= max_nodes &&
+bool rrt_workspace_is_usable(const PlannerWorkspace& ws, std::size_t max_nodes,
+                             std::size_t cell_count) {
+    return ws.capacity >= cell_count && ws.heap != nullptr &&
+           ws.rrt.capacity >= max_nodes &&
            ws.rrt.nodes != nullptr && ws.rrt.parents != nullptr &&
-           ws.rrt.path != nullptr;
+           ws.rrt.path != nullptr && ws.clearance_robot != nullptr &&
+           ws.clearance_smooth != nullptr &&
+           ws.clearance_robot != ws.clearance_smooth;
 }
 
 // Maps a map-frame point to a cell index. Returns false if the point is
@@ -97,7 +102,8 @@ bool point_to_cell(const map::GridMap& grid, Point2D p, std::size_t& ix,
                    std::size_t& iy) {
     const real fx = (p.x - grid.origin.x) / map::kCellResolution_m;
     const real fy = (p.y - grid.origin.y) / map::kCellResolution_m;
-    if (!std::isfinite(fx) || !std::isfinite(fy) || fx < 0.0 || fy < 0.0) {
+    if (!std::isfinite(fx) || !std::isfinite(fy) || fx < real(0) ||
+        fy < real(0)) {
         return false;
     }
     const real cx = std::floor(fx);
@@ -120,6 +126,30 @@ Point2D cell_centre(const map::GridMap& grid, std::size_t ix, std::size_t iy) {
     };
 }
 
+// Exact cell-centre clearance memoization for one planner radius. The cache is
+// caller-owned and is reset at the start of every plan(); a NaN entry means
+// "not computed yet". The geometry is unchanged because the cached value comes
+// from the same map::clearance() used by the non-cached path.
+real cached_cell_clearance(const map::GridMap& grid, std::size_t cell,
+                           real radius, real* cache, std::size_t capacity) {
+    if (cache == nullptr || cell >= capacity) {
+        return -std::numeric_limits<real>::infinity();
+    }
+    real value = cache[cell];
+    if (std::isnan(value)) {
+        value = map::clearance(
+            grid, cell_centre(grid, cell % grid.width, cell / grid.width), radius);
+        cache[cell] = value;
+    }
+    return value;
+}
+
+void clear_clearance_caches(PlannerWorkspace& ws, std::size_t cell_count) {
+    const real nan = std::numeric_limits<real>::quiet_NaN();
+    std::fill(ws.clearance_robot, ws.clearance_robot + cell_count, nan);
+    std::fill(ws.clearance_smooth, ws.clearance_smooth + cell_count, nan);
+}
+
 // Octile distance between two cells, in cell units. Admissible and
 // consistent for 8-connected moves with costs 1 and sqrt(2).
 real octile_distance(const map::GridMap& grid, std::size_t a, std::size_t b) {
@@ -132,7 +162,7 @@ real octile_distance(const map::GridMap& grid, std::size_t a, std::size_t b) {
     const real dy = static_cast<real>(ay > by ? ay - by : by - ay);
     const real major = dx > dy ? dx : dy;
     const real minor = dx > dy ? dy : dx;
-    return major + (kDiagonalCost - 1.0) * minor;
+    return major + (kDiagonalCost - real(1)) * minor;
 }
 
 // Maximum smoothed segment length in cells: PATH_SMOOTH_MAX_SEGMENT_M
@@ -141,11 +171,11 @@ real octile_distance(const map::GridMap& grid, std::size_t a, std::size_t b) {
 // step without breaking the cap.
 bool segment_cap_cells(real& cap_cells) {
     const real cap_m = PATH_SMOOTH_MAX_SEGMENT_M;
-    if (!std::isfinite(cap_m) || !(cap_m > 0.0)) {
+    if (!std::isfinite(cap_m) || !(cap_m > real(0))) {
         return false;
     }
     const real cells = cap_m / map::kCellResolution_m;
-    if (!(cells >= std::sqrt(2.0))) {
+    if (!(cells >= std::sqrt(real(2)))) {
         return false;
     }
     cap_cells = cells;
@@ -158,7 +188,7 @@ bool segment_cap_cells(real& cap_cells) {
 // The Bresenham walk preserves the existing line-of-sight behaviour
 // [FROM: user approval, clearance unification].
 bool line_is_clear(const map::GridMap& grid, std::size_t from,
-                   std::size_t to, real radius) {
+                   std::size_t to, real radius, real* cache) {
     if (!std::isfinite(radius) || radius < real(0)) {
         return false;
     }
@@ -173,13 +203,10 @@ bool line_is_clear(const map::GridMap& grid, std::size_t from,
     const long long sy = y < y1 ? 1 : -1;
     long long err = dx + dy;
     for (;;) {
-        const Point2D p{
-            grid.origin.x +
-                (static_cast<real>(x) + real(0.5)) * map::kCellResolution_m,
-            grid.origin.y +
-                (static_cast<real>(y) + real(0.5)) * map::kCellResolution_m,
-        };
-        if (map::clearance(grid, p, radius) < radius) {
+        const std::size_t cell = static_cast<std::size_t>(y) * grid.width +
+                                 static_cast<std::size_t>(x);
+        if (cached_cell_clearance(grid, cell, radius, cache,
+                                  grid.width * grid.height) < radius) {
             return false;
         }
         if (x == x1 && y == y1) {
@@ -213,7 +240,8 @@ bool within_length(const map::GridMap& grid, std::size_t from, std::size_t to,
 // a valid grid step. Kept cells are written at an index <= the index last read,
 // so no unread entry is overwritten. Returns the new count.
 std::size_t smooth_chain(const map::GridMap& grid, std::size_t* chain,
-                         std::size_t count, real radius, real max_cells) {
+                         std::size_t count, real radius, real max_cells,
+                         real* cache) {
     if (count <= 2) {
         return count;
     }
@@ -223,7 +251,7 @@ std::size_t smooth_chain(const map::GridMap& grid, std::size_t* chain,
         std::size_t next = cur + 1;
         for (std::size_t j = count - 1; j > cur + 1; --j) {
             if (within_length(grid, chain[cur], chain[j], max_cells) &&
-                line_is_clear(grid, chain[cur], chain[j], radius)) {
+                line_is_clear(grid, chain[cur], chain[j], radius, cache)) {
                 next = j;
                 break;
             }
@@ -418,7 +446,7 @@ void dstar_remove(DStarWorkspace& d, std::size_t cell) {
 // Recompute rhs for one cell and update its queue membership. Every edge uses
 // the shared line clearance, so D*-Lite has the same boundary as A* and TEB.
 void dstar_update_vertex(const map::GridMap& grid, DStarWorkspace& d,
-                         std::size_t cell, real radius) {
+                         std::size_t cell, real radius, real* cache) {
     if (cell == d.goal_cell) {
         d.rhs[cell] = real(0);
     } else {
@@ -444,11 +472,12 @@ void dstar_update_vertex(const map::GridMap& grid, DStarWorkspace& d,
                 if (!std::isfinite(d.g_cost[n])) {
                     continue;
                 }
-                if (!line_is_clear(grid, cell, n, radius)) {
+                if (!line_is_clear(grid, cell, n, radius, cache)) {
                     continue;
                 }
                 const bool diagonal = dx != 0 && dy != 0;
-                const real step = dstar_step_cost(grid, n, diagonal, radius);
+                const real step =
+                    dstar_step_cost(grid, n, diagonal, radius, cache);
                 const real candidate = step + d.g_cost[n];
                 if (candidate < best) {
                     best = candidate;
@@ -547,7 +576,7 @@ bool dstar_process_changes(const map::GridMap& grid, PlannerWorkspace& ws,
     for (std::size_t i = 0; i < dirty_count; ++i) {
         const std::size_t cell = ws.parent[i];
         d.dirty[cell] = false;
-        dstar_update_vertex(grid, d, cell, radius);
+        dstar_update_vertex(grid, d, cell, radius, ws.clearance_robot);
     }
     std::copy(grid.cells, grid.cells + cell_count, d.previous_map);
     return true;
@@ -558,7 +587,7 @@ bool dstar_process_changes(const map::GridMap& grid, PlannerWorkspace& ws,
 // the next plan() call can continue.
 Status dstar_compute_shortest_path(const map::GridMap& grid,
                                    DStarWorkspace& d, std::size_t max_expansions,
-                                   real radius) {
+                                   real radius, real* cache) {
     std::size_t expansions = 0;
     for (;;) {
         const real start_min = std::min(d.g_cost[d.start_cell],
@@ -612,12 +641,12 @@ Status dstar_compute_shortest_path(const map::GridMap& grid,
                     dstar_update_vertex(
                         grid, d, static_cast<std::size_t>(ny) * w +
                                       static_cast<std::size_t>(nx),
-                        radius);
+                        radius, cache);
                 }
             }
         } else {
             d.g_cost[u] = std::numeric_limits<real>::infinity();
-            dstar_update_vertex(grid, d, u, radius);
+            dstar_update_vertex(grid, d, u, radius, cache);
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) {
@@ -632,7 +661,7 @@ Status dstar_compute_shortest_path(const map::GridMap& grid,
                     dstar_update_vertex(
                         grid, d, static_cast<std::size_t>(ny) * w +
                                       static_cast<std::size_t>(nx),
-                        radius);
+                        radius, cache);
                 }
             }
         }
@@ -685,11 +714,12 @@ Status dstar_extract(const map::GridMap& grid, DStarWorkspace& d,
                 if (!std::isfinite(d.g_cost[n])) {
                     continue;
                 }
-                if (!line_is_clear(grid, cur, n, radius)) {
+                if (!line_is_clear(grid, cur, n, radius, ws.clearance_robot)) {
                     continue;
                 }
                 const bool diagonal = dx != 0 && dy != 0;
-                const real step = dstar_step_cost(grid, n, diagonal, radius);
+                const real step = dstar_step_cost(grid, n, diagonal, radius,
+                                                   ws.clearance_robot);
                 const real cost = step + d.g_cost[n];
                 const real goal_distance = octile_distance(grid, n, d.goal_cell);
                 if (cost < best_cost ||
@@ -718,7 +748,7 @@ Status dstar_extract(const map::GridMap& grid, DStarWorkspace& d,
     // [ASSUMED: D*-Lite-only smoothing allowance, not PH-0022 itself]
     const std::size_t kept =
         smooth_chain(grid, ws.heap, count, smooth_radius,
-                     max_segment_cells + real(2));
+                     max_segment_cells + real(2), ws.clearance_smooth);
     for (std::size_t i = 0; i < kept; ++i) {
         const std::size_t cell = ws.heap[i];
         out.data[i] = cell_centre(grid, cell % w, cell / w);
@@ -761,7 +791,7 @@ public:
         // Refuse to run without a valid resolution or grid. PH-0008 is
         // unreplaced until initialize() passes.
         if (!std::isfinite(map::kCellResolution_m) ||
-            !(map::kCellResolution_m > 0.0) || !grid_is_usable(map)) {
+            !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
             return fault;
         }
         if (config.max_expansions == 0) {
@@ -769,8 +799,8 @@ public:
         }
         const real robot_radius = ROBOT_RADIUS_M;
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
-        if (!std::isfinite(robot_radius) || !(robot_radius > 0.0) ||
-            !std::isfinite(smooth_margin) || smooth_margin < 0.0) {
+        if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
+            !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
             return fault;
         }
         const real smooth_radius = robot_radius + smooth_margin;
@@ -778,7 +808,7 @@ public:
             return fault;
         }
         // Smoothed segment cap (PH-0022).
-        real max_segment_cells = 0.0;
+        real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
             return fault;
         }
@@ -788,6 +818,7 @@ public:
         if (!workspace_is_usable(ws, cell_count)) {
             return fault;
         }
+        clear_clearance_caches(ws, cell_count);
 
         std::size_t sx = 0;
         std::size_t sy = 0;
@@ -858,7 +889,8 @@ public:
                     if (ws.closed[n]) {
                         continue;
                     }
-                    if (!line_is_clear(map, cur, n, robot_radius)) {
+                    if (!line_is_clear(map, cur, n, robot_radius,
+                                       ws.clearance_robot)) {
                         continue;
                     }
                     const bool diagonal = dx != 0 && dy != 0;
@@ -901,8 +933,9 @@ public:
             }
             c = ws.parent[c];
         }
-        const std::size_t kept =
-            smooth_chain(map, ws.heap, count, smooth_radius, max_segment_cells);
+        const std::size_t kept = smooth_chain(
+            map, ws.heap, count, smooth_radius, max_segment_cells,
+            ws.clearance_smooth);
         for (std::size_t i = 0; i < kept; ++i) {
             const std::size_t cell = ws.heap[i];
             out.data[i] = cell_centre(map, cell % w, cell / w);
@@ -921,7 +954,7 @@ public:
         const GlobalGuide no_path{Status::NoPath, none};
 
         if (!std::isfinite(map::kCellResolution_m) ||
-            !(map::kCellResolution_m > 0.0) || !grid_is_usable(map)) {
+            !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
             return fault;
         }
         if (config.max_expansions == 0) {
@@ -929,15 +962,15 @@ public:
         }
         const real robot_radius = ROBOT_RADIUS_M;
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
-        if (!std::isfinite(robot_radius) || !(robot_radius > 0.0) ||
-            !std::isfinite(smooth_margin) || smooth_margin < 0.0) {
+        if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
+            !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
             return fault;
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
             return fault;
         }
-        real max_segment_cells = 0.0;
+        real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
             return fault;
         }
@@ -947,6 +980,7 @@ public:
         if (!dstar_workspace_is_usable(ws, cell_count)) {
             return fault;
         }
+        clear_clearance_caches(ws, cell_count);
 
         std::size_t sx = 0;
         std::size_t sy = 0;
@@ -1001,7 +1035,7 @@ public:
         }
 
         const Status search = dstar_compute_shortest_path(
-            map, d, config.max_expansions, robot_radius);
+            map, d, config.max_expansions, robot_radius, ws.clearance_robot);
         if (search != Status::Valid) {
             return GlobalGuide{search, none};
         }
@@ -1026,7 +1060,7 @@ public:
         const GlobalGuide no_path{Status::NoPath, none};
 
         if (!std::isfinite(map::kCellResolution_m) ||
-            !(map::kCellResolution_m > 0.0) || !grid_is_usable(map)) {
+            !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
             return fault;
         }
         if (config.max_nodes == 0 || !std::isfinite(config.rrt_step_size) ||
@@ -1040,21 +1074,23 @@ public:
         }
         const real robot_radius = ROBOT_RADIUS_M;
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
-        if (!std::isfinite(robot_radius) || !(robot_radius > 0.0) ||
-            !std::isfinite(smooth_margin) || smooth_margin < 0.0) {
+        if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
+            !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
             return fault;
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
             return fault;
         }
-        real max_segment_cells = 0.0;
+        real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
             return fault;
         }
-        if (!rrt_workspace_is_usable(ws, config.max_nodes)) {
+        if (!rrt_workspace_is_usable(ws, config.max_nodes,
+                                     map.width * map.height)) {
             return fault;
         }
+        clear_clearance_caches(ws, map.width * map.height);
 
         std::size_t sx = 0;
         std::size_t sy = 0;
@@ -1082,7 +1118,8 @@ public:
 
         // A straight start-to-goal segment is the shortest possible guide.
         // Check it before building a tree so an open map does not pay RRT cost.
-        if (line_is_clear(map, start_cell, goal_cell, robot_radius)) {
+        if (line_is_clear(map, start_cell, goal_cell, robot_radius,
+                          ws.clearance_robot)) {
             if (out.data == nullptr || out.capacity < 2) {
                 return fault;
             }
@@ -1161,7 +1198,8 @@ public:
             }
             const std::size_t nearest_cell = niy * w + nix;
             const std::size_t next_cell = ciy * w + cix;
-            if (!line_is_clear(map, nearest_cell, next_cell, robot_radius)) {
+            if (!line_is_clear(map, nearest_cell, next_cell, robot_radius,
+                               ws.clearance_robot)) {
                 continue;
             }
 
@@ -1198,7 +1236,8 @@ public:
             std::size_t tix = 0;
             std::size_t tiy = 0;
             if (point_to_cell(map, tolerance_node, tix, tiy) &&
-                line_is_clear(map, tiy * w + tix, goal_cell, robot_radius)) {
+                line_is_clear(map, tiy * w + tix, goal_cell, robot_radius,
+                              ws.clearance_robot)) {
                 rrt.nodes[node_count] = goal;
                 rrt.parents[node_count] = goal_index;
                 goal_index = node_count;
@@ -1249,7 +1288,7 @@ public:
                     continue;
                 }
                 if (line_is_clear(map, anchor_cell, cy * w + cx,
-                                  robot_radius)) {
+                                  robot_radius, ws.clearance_robot)) {
                     next = j;
                     break;
                 }
@@ -1290,9 +1329,9 @@ public:
             return fault;
         }
 
-        const std::size_t kept = smooth_chain(map, ws.heap, cell_count,
-                                              smooth_radius,
-                                              max_segment_cells);
+        const std::size_t kept = smooth_chain(
+            map, ws.heap, cell_count, smooth_radius, max_segment_cells,
+            ws.clearance_smooth);
         for (std::size_t i = 0; i < kept; ++i) {
             const std::size_t cell = ws.heap[i];
             out.data[i] = cell_centre(map, cell % w, cell / w);

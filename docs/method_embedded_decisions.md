@@ -42,7 +42,9 @@ poses.
 `solve()` constructs no containers. A null, undersized or aliased buffer returns
 `Status::Fault` rather than allocating or truncating. The same rule already
 applied to the global planner (`PlannerWorkspace`, `WaypointBuffer`) and to every
-map layer, which are non-owning views.
+map layer, which are non-owning views. `PlannerWorkspace` now also carries two
+caller-owned exact cell-clearance caches, one for the robot radius and one for
+the smoothing radius; both are reset at the start of every plan.
 
 **Why.** A dynamic allocation in an RTOS control loop adds an unbounded worst-case
 latency and fragments the heap; the deployment cannot accept either
@@ -67,6 +69,11 @@ captured since the previous cycle. When it is false:
 Re-marking identical beams every cycle spends CPU to produce the same map, and
 age-checking the same measurement would stop the core between sweeps
 [FROM: user approval, Q3].
+
+The new-sweep age check uses `LIDAR_STALE_TIMEOUT_S` (`PH-0023`, 5.5 s), which
+covers a roughly 5 s sweep stamped at its start. The fast sensors keep the much
+shorter `SENSOR_STALE_TIMEOUT_S` (`PH-0005`, 1.0 s), so a stalled pose, encoder,
+gyro or steering source is still reported promptly.
 
 If the first cycle reports `is_new_sweep == false`, no map exists yet, so
 `step()` returns `Fault` instead of planning on caller-initialized cells. The
@@ -117,7 +124,8 @@ The constraints that decide the size are fixed, even though the numbers are not:
 the grid must contain the start, the goal, the robot footprint plus
 `INFLATION_RADIUS_M` around every obstacle, and the TEB horizon reach. Memory is
 linear in cells: four grid layers at one byte each, plus the planner workspace
-at roughly 29 bytes per cell with `real` costs on a 64-bit host
+at roughly 37 bytes per cell with `real` costs and both clearance caches on a
+64-bit host
 [FROM: the struct definitions].
 
 ## Q7 — step time and TEB settings
@@ -127,7 +135,10 @@ Deferred. No timing has been measured, so no budget is claimed.
 The knobs already exist in `TebConfig` and need no code change: `horizon_steps`
 and `iterations` dominate the cost, which is `O(iterations × 2N × N)` cost
 evaluations for a horizon of `N` steps. `step_dt` is not free: it must equal
-`snapshot.dt`, so the horizon duration is `horizon_steps × dt`.
+`snapshot.dt`, so the horizon duration is `horizon_steps × dt`. The proposed
+`iterations = 20`, `horizon_steps = 6` option was tested in `wall_sim`; it did
+not complete any of the three planner runs, so it is not a passing hardware
+recommendation. The default remains 100 iterations and 10 horizon steps.
 
 ## Q8 — pose source
 

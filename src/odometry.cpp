@@ -53,7 +53,7 @@ OdometryEstimate EncoderGyroOdometry::predict(const InputSnapshot& snapshot) con
     const OdometryEstimate fault{{nan, nan, nan}, nan, nan, Status::Fault};
 
     // No silent fallback: an unreplaced wheel radius or invalid input faults.
-    if (!(WHEEL_RADIUS_M > 0.0)) {
+    if (!(WHEEL_RADIUS_M > real(0))) {
         return fault;
     }
     if (!snapshot_is_finite(snapshot) || !(snapshot.dt > 0.0)) {

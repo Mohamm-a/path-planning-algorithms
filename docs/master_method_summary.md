@@ -20,7 +20,7 @@ The host supplies one immutable snapshot per control cycle. The snapshot is the 
 | Sweep flag | Boolean | True only when the LiDAR view contains a sweep captured since the previous cycle. |
 | Planner kind | Enumeration | Requests A*, D* Lite, or RRT; all three are implemented. |
 
-The LiDAR is deliberately allowed to be slower than the control loop. A complete sweep is delivered once and then repeated with `is_new_sweep = false` until the next sweep is ready. The sweep should be stamped at completion time, so its age at delivery is approximately one control cycle.
+The LiDAR is deliberately allowed to be slower than the control loop. A complete sweep is delivered once and then repeated with `is_new_sweep = false` until the next sweep is ready. A newly delivered sweep may be stamped at its start; the 5.5 s `LIDAR_STALE_TIMEOUT_S` budget covers a roughly five-second sweep, while the fast sensors keep the 1.0 s timeout.
 
 The `encoder_rpm` field is the **effective rear-wheel RPM**, not raw motor RPM. The core applies the wheel-radius conversion directly, so passing motor-shaft RPM would overstate speed by the combined gearbox and differential ratio. The lidcar adapter owns that division.
 
@@ -71,10 +71,10 @@ where `v` is the signed forward speed, `delta` is the steering angle, and `L` is
 Yaw Rate = (Speed * tan(Steering)) / Wheelbase
 ```
 
-The steering angle must remain strictly below a right angle, because `tan(delta)` is unbounded at `±pi/2`. The configured limit is `pi/4`, which gives a finite tangent of 1. With a wheelbase of 0.245 m, the minimum rear-axle turn radius is:
+The steering angle must remain strictly below a right angle, because `tan(delta)` is unbounded at `±pi/2`. The hardware limit is `0.39 rad` (approximately 22 degrees), which keeps the tangent finite. With a wheelbase of 0.245 m, the minimum rear-axle turn radius is:
 
 ```text
-R_min = L / tan(delta_max) = 0.245 / tan(pi/4) = 0.245 m
+R_min = L / tan(delta_max) = 0.245 / tan(0.39) = 0.596 m
 ```
 
 The model is kinematic: it assumes ideal rolling, no tyre slip, no actuator delay, and perfect tracking of the commanded speed and steering. These assumptions are appropriate for the low-speed planning layer; they are not a dynamic vehicle model.
@@ -158,6 +158,8 @@ Two properties matter for a slow LiDAR:
 1. A repeated sweep is not re-marked. The map generation and the global plan therefore remain stable between sweeps.
 2. The repeated sweep is not age-checked. A five-second sweep does not make the core report `StaleSensor` on every cycle; the host controls when a sweep is genuinely new.
 
+When a sweep is new, its age is compared with `LIDAR_STALE_TIMEOUT_S` (5.5 s), not the 1.0 s fast-sensor threshold. The separate budget covers a roughly five-second sweep whose timestamp is stamped at the start; the pose, encoder, gyro and steering checks keep the short 1.0 s timeout.
+
 The costmap is conservative. Cells that have never been observed are `Unknown`, and all three planners treat `Unknown` as blocked. This prevents planning through unseen space, at the cost of requiring the map to be explored before a route can be found.
 
 ### 3.3 Global planners: A*, D*-Lite and RRT
@@ -206,7 +208,7 @@ The heuristic is octile distance, which is consistent for the eight-connected mo
 
 Smoothing shortens the path by jumping to the farthest cell that is visible along a straight line. Every cell along the candidate segment must satisfy the shared clearance, and the jump length is capped. The result is a topological guide: a short polyline that tells the local planner where to go, not a full trajectory.
 
-D*-Lite keeps its `g`, `rhs` and priority queue across calls. Geometry or goal changes reinitialize the cost field; start motion updates the accumulated `km`; map changes are diffed against the previous snapshot and the affected vertices are repaired. Extraction minimises `step + g`, then octile distance to the goal, then the lower cell index. Each D*-Lite step also carries a soft clearance preference below 0.40 m; it shapes the route but does not replace the strict `ROBOT_RADIUS_M` check. Its cell-centre chain allows two extra cells over the A* smoothing cap. It reports `NoPath` when the start cannot be made consistent and `PlannerTimeout` when the expansion budget is exhausted.
+D*-Lite keeps its `g`, `rhs` and priority queue across calls. Geometry or goal changes reinitialize the cost field; start motion updates the accumulated `km`; map changes are diffed against the previous snapshot and the affected vertices are repaired. Extraction minimises `step + g`, then octile distance to the goal, then the lower cell index. Each D*-Lite step also carries a soft clearance preference below 0.45 m; it shapes the route but does not replace the strict `ROBOT_RADIUS_M` check. Its cell-centre chain allows two extra cells over the A* smoothing cap. It reports `NoPath` when the start cannot be made consistent and `PlannerTimeout` when the expansion budget is exhausted.
 
 RRT grows a bounded tree with linear nearest-neighbour search, a deterministic xorshift32 seed, goal-biased samples, step-size steering and a `line_is_clear` edge check. It keeps the cheapest goal-tolerance node over the sampling budget, reserves a slot for the exact goal, appends it when that edge is clear, and pulls line-of-sight shortcuts from the goal back toward the root before smoothing. A clear start-to-goal segment returns directly. Exhausting `max_nodes` returns `PlannerTimeout`; it never falls back to A*.
 
@@ -262,8 +264,8 @@ Projection enforces the physical limits before every cost evaluation:
 | Limit | Configured value |
 |---|---|
 | Wheelbase | 0.245 m |
-| Maximum steering magnitude | pi/4 rad |
-| Maximum speed | 0.5 m/s |
+| Maximum steering magnitude | 0.39 rad (approximately 22 degrees) |
+| Maximum speed | 0.3 m/s |
 | Maximum acceleration | 1.0 m/s² |
 | Maximum steering rate | pi/3 rad/s |
 | Robot radius | 0.30 m |
@@ -297,23 +299,24 @@ The core is designed for a deterministic real-time loop on Zephyr. `step()` perf
 
 The `Core` object allocates its private implementation once during construction, which is setup rather than control-loop work. A null, undersized, or aliased workspace returns `Fault`; the core never allocates a replacement or silently truncates a buffer.
 
-This design avoids heap fragmentation, unpredictable allocator latency, and out-of-memory failures during motion. It also makes memory use statically analysable. At 32 bits, the A* workspace is 17 bytes per cell (4-byte cost, three 4-byte indices/flags, and one byte for the closed flag), plus four one-byte grid layers, for 21 bytes per cell. A 10 m by 10 m map at 0.05 m resolution has 40,000 cells and requires approximately 840 KB, which fits the target's PSRAM.
+This design avoids heap fragmentation, unpredictable allocator latency, and out-of-memory failures during motion. It also makes memory use statically analysable. At 32 bits, the A* workspace is 25 bytes per cell: a 4-byte cost, three 4-byte indices/flags, one byte for the closed flag, and two 4-byte clearance caches. Four one-byte grid layers bring the total to 29 bytes per cell. A 10 m by 10 m map at 0.05 m resolution has 40,000 cells and requires approximately 1.16 MB, which fits the target's PSRAM.
 
 ## 5. Placeholder and guard system
 
 Every physical dimension, limit, calibration, and timing constant is a compile-time `#define` in `placeholders.hpp`. This keeps the physical configuration out of runtime state and guarantees that every translation unit in a build sees the same value.
 
-The 17 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
+The 18 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
 
 | Quantity | Placeholder | Value |
 |---|---|---|
 | Wheelbase | `WHEELBASE_M` | 0.245 m |
-| Maximum steering | `MAX_STEER_RAD` | pi/4 rad |
-| Maximum speed | `MAX_SPEED_MPS` | 0.5 m/s |
-| Stale timeout | `SENSOR_STALE_TIMEOUT_S` | 1.0 s |
+| Maximum steering | `MAX_STEER_RAD` | 0.39 rad (approximately 22 degrees) |
+| Maximum speed | `MAX_SPEED_MPS` | 0.3 m/s |
+| Fast-sensor stale timeout | `SENSOR_STALE_TIMEOUT_S` | 1.0 s |
+| LiDAR stale timeout | `LIDAR_STALE_TIMEOUT_S` | 5.5 s |
 | Inflation radius | `INFLATION_RADIUS_M` | 0.05 m |
 | Map resolution | `MAP_RESOLUTION_M` | 0.05 m per cell |
-| Wheel radius | `WHEEL_RADIUS_M` | 0.056 m |
+| Wheel radius | `WHEEL_RADIUS_M` | 0.055 m |
 | LiDAR x offset | `LIDAR_MOUNT_X_M` | 0.275 m |
 | LiDAR y offset | `LIDAR_MOUNT_Y_M` | 0.0 m |
 | LiDAR yaw | `LIDAR_MOUNT_THETA_RAD` | 0.0 rad |
@@ -333,7 +336,7 @@ The guard is intentionally retained after resolution. The values are no longer m
 
 The architecture is exercised end to end by `sim/wall_sim.cpp`, a two-dimensional closed-loop simulation. A virtual robot moves from a start pose to a goal in a 10 m by 10 m world containing one vertical wall. A virtual LiDAR produces 180 beams over a 180-degree forward span. The plant tracks the commanded next pose exactly, and the encoder, steering, and gyro values for the next cycle are derived from that motion, so the core's odometry reproduces the simulated pose.
 
-The simulation runs at 10 Hz with a 0.1 s control period. It uses the approved physical values: 0.30 m robot radius, 0.05 m map resolution, 0.05 m inflation, 0.4 m/s target speed, and the selected global planner plus TEB. The wall is sensed through the LiDAR rather than loaded into the fixed layer, so the map manager, inflation layer, and global planner all participate.
+The simulation runs at 10 Hz with a 0.1 s control period. It uses the approved physical values: 0.30 m robot radius, 0.05 m map resolution, 0.05 m inflation, 0.3 m/s target speed, and the selected global planner plus TEB. The wall is sensed through the LiDAR rather than loaded into the fixed layer, so the map manager, inflation layer, and global planner all participate.
 
 A run succeeds only when all of the following hold:
 
@@ -342,6 +345,6 @@ A run succeeds only when all of the following hold:
 3. Every cycle returns `Valid`; `NoPath`, `StaleSensor`, `PlannerTimeout`, and `Fault` terminate the run.
 4. The run completes within the cycle limit.
 
-The unmodified simulation uses a target speed of 0.4 m/s. In the `-O2` build, A* reaches the goal in 314 cycles, D*-Lite in 322 cycles, and RRT in 340 cycles; all three report `RESULT SUCCESS` and never fall below the wall clearance. The runs are built with `-O2 -Wall -Wextra -Wpedantic -Werror`; compilation, the startup guard, and the closed-loop runs all pass. Exact final poses are in `sim/README.md`.
+The simulation uses a target speed of 0.3 m/s. In the `-O2` build, A* reaches the goal in 545 cycles and RRT in 426 cycles; D*-Lite, with its final 0.45 m soft target, stops with `NoPath` at cycle 201 in this physical configuration. Runs are built with `-O2 -Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`; compilation and the startup guard pass. Exact final poses and the D*-Lite limitation are in `sim/README.md`.
 
 The simulation validates the interaction of the stages, the map/inflation pipeline, the guide smoothing, the local planner's feasibility checks, and the output contract. It is not a hardware test: the plant is ideal, there is no sensor or actuator noise, and the ESP32-S3 execution time is not measured. Those measurements remain part of the physical commissioning step.

@@ -31,7 +31,7 @@ constexpr real kInf = std::numeric_limits<real>::infinity();
 // inflation radius sentinel is -1.0, so 0.0 (no inflation) is valid.
 bool placeholders_valid() {
     return std::isfinite(INFLATION_RADIUS_M) && INFLATION_RADIUS_M >= 0.0 &&
-           std::isfinite(kCellResolution_m) && kCellResolution_m > 0.0 &&
+           std::isfinite(kCellResolution_m) && kCellResolution_m > real(0) &&
            std::isfinite(LIDAR_MAX_RANGE_M) && LIDAR_MAX_RANGE_M > 0.0 &&
            std::isfinite(LIDAR_MOUNT_X_M) &&
            std::isfinite(LIDAR_MOUNT_Y_M) &&
@@ -86,7 +86,8 @@ bool lidar_valid(const LidarView& lidar) {
     }
     for (std::size_t i = 0; i < lidar.count; ++i) {
         const LidarPoint& beam = lidar.data[i];
-        if (!std::isfinite(beam.r) || beam.r < 0.0 || !std::isfinite(beam.alpha)) {
+        if (!std::isfinite(beam.r) || beam.r < real(0) ||
+            !std::isfinite(beam.alpha)) {
             return false;
         }
     }
@@ -99,14 +100,14 @@ bool clip_to_grid(real ax, real ay, real bx, real by, real w, real h,
                   real& t0, real& t1) {
     const real dx = bx - ax;
     const real dy = by - ay;
-    t0 = 0.0;
-    t1 = 1.0;
+    t0 = real(0);
+    t1 = real(1);
     const auto clip = [&t0, &t1](real p, real q) {
-        if (p == 0.0) {
-            return q >= 0.0;
+        if (p == real(0)) {
+            return q >= real(0);
         }
         const real r = q / p;
-        if (p < 0.0) {
+        if (p < real(0)) {
             if (r > t1) {
                 return false;
             }
@@ -130,7 +131,7 @@ bool clip_to_grid(real ax, real ay, real bx, real by, real w, real h,
 // Maps a grid coordinate in [0, n] to a valid cell index in [0, n - 1].
 long long clamp_cell(real g, long long n) {
     const real f = std::floor(g);
-    if (f < 0.0) {
+    if (f < real(0)) {
         return 0;
     }
     if (f >= static_cast<real>(n)) {
@@ -163,14 +164,16 @@ void trace_segment(const MutableGridMap& grid, real ax, real ay, real bx,
     real t_max_y = kInf;
     real t_delta_x = kInf;
     real t_delta_y = kInf;
-    if (dx != 0.0) {
-        t_delta_x = 1.0 / std::fabs(dx);
-        t_max_x = (dx > 0.0 ? (static_cast<real>(cx + 1) - ax) : (ax - static_cast<real>(cx))) /
+    if (dx != real(0)) {
+        t_delta_x = real(1) / std::fabs(dx);
+        t_max_x = (dx > real(0) ? (static_cast<real>(cx + 1) - ax)
+                                : (ax - static_cast<real>(cx))) /
                   std::fabs(dx);
     }
-    if (dy != 0.0) {
-        t_delta_y = 1.0 / std::fabs(dy);
-        t_max_y = (dy > 0.0 ? (static_cast<real>(cy + 1) - ay) : (ay - static_cast<real>(cy))) /
+    if (dy != real(0)) {
+        t_delta_y = real(1) / std::fabs(dy);
+        t_max_y = (dy > real(0) ? (static_cast<real>(cy + 1) - ay)
+                                : (ay - static_cast<real>(cy))) /
                   std::fabs(dy);
     }
 
@@ -223,15 +226,16 @@ void cast_beam(const MutableGridMap& slam, const Pose2D& pose, const LidarPoint&
     const real gex = (ex - slam.origin.x) / res;
     const real gey = (ey - slam.origin.y) / res;
 
-    real t0 = 0.0;
-    real t1 = 0.0;
+    real t0 = real(0);
+    real t1 = real(0);
     if (!clip_to_grid(gox, goy, gex, gey, w, h, t0, t1)) {
         return;  // Beam lies entirely outside the grid: clipped silently.
     }
     const real dx = gex - gox;
     const real dy = gey - goy;
-    const bool endpoint_clipped = t1 < 1.0;
-    const bool endpoint_inside = gex >= 0.0 && gex < w && gey >= 0.0 && gey < h;
+    const bool endpoint_clipped = t1 < real(1);
+    const bool endpoint_inside =
+        gex >= real(0) && gex < w && gey >= real(0) && gey < h;
     const bool mark_hit = in_range && !endpoint_clipped && endpoint_inside;
 
     trace_segment(slam, gox + t0 * dx, goy + t0 * dy, gox + t1 * dx, goy + t1 * dy,
@@ -244,8 +248,8 @@ bool build_inflation(const GridMap& fixed, const GridMap& slam,
                      const MutableGridMap& inflation) {
     const real res = kCellResolution_m;
     const real radius = INFLATION_RADIUS_M;
-    if (!std::isfinite(res) || !(res > 0.0) ||
-        !std::isfinite(radius) || radius < 0.0) {
+    if (!std::isfinite(res) || !(res > real(0)) ||
+        !std::isfinite(radius) || radius < real(0)) {
         return false;
     }
     if (inflation.width != 0 &&

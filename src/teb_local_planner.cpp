@@ -54,8 +54,10 @@ real wrap_angle(real a) {
 // placeholder is not a valid physical value. The steering limit must be below
 // pi/2, where tan() is finite.
 bool placeholders_replaced() {
-    return WHEELBASE_M > 0.0 && MAX_STEER_RAD > 0.0 &&
-           MAX_STEER_RAD < static_cast<double>(kPi) / 2.0 && MAX_SPEED_MPS > 0.0 &&
+    const double max_steer = static_cast<double>(MAX_STEER_RAD);
+    const double max_speed = static_cast<double>(MAX_SPEED_MPS);
+    return WHEELBASE_M > 0.0 && max_steer > 0.0 &&
+           max_steer < static_cast<double>(kPi) / 2.0 && max_speed > 0.0 &&
            ROBOT_RADIUS_M > 0.0 && MAX_ACCEL_MPS2 > 0.0 &&
            MAX_STEER_RATE_RADPS > 0.0 && map::kCellResolution_m > real(0);
 }

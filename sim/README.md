@@ -13,7 +13,7 @@ It is not part of the core library and is not built by default.
 | Wall | segment (5.0, 2.0) to (5.0, 8.0) |
 | LiDAR | 180 beams over -1.57 to 1.57 rad |
 | Cycle period | 0.1 s |
-| Max cycles | 500 |
+| Max cycles | 800 |
 | Wall clearance | 0.05 m beyond robot radius |
 
 The plant model assumes the robot tracks `next_pose` exactly each cycle, with
@@ -28,6 +28,7 @@ The sim is off by default. Enable it with the CMake option `ROBOT_CORE_BUILD_SIM
 cmake -S . -B build -DROBOT_CORE_BUILD_SIM=ON \
       -DCMAKE_CXX_FLAGS="-DWHEELBASE_M=<value> -DMAX_STEER_RAD=<value> \
         -DMAX_SPEED_MPS=<value> -DSENSOR_STALE_TIMEOUT_S=<value> \
+        -DLIDAR_STALE_TIMEOUT_S=<value> \
         -DINFLATION_RADIUS_M=<value> -DMAP_RESOLUTION_M=<value> \
         -DWHEEL_RADIUS_M=<value> -DLIDAR_MOUNT_X_M=<value> \
         -DLIDAR_MOUNT_Y_M=<value> -DLIDAR_MOUNT_THETA_RAD=<value> \
@@ -47,15 +48,17 @@ cmake --build build --target wall_sim
 ## Run
 
 ```bash
-./build/sim/wall_sim [speed_mps] [w_guide] [w_obstacle] [astar|dstar|rrt]
+./build/sim/wall_sim [speed_mps] [w_guide] [w_obstacle] [astar|dstar|rrt] [iterations] [horizon_steps]
 ```
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `speed_mps` | 0.4 | Target speed, must be > 0 and <= `MAX_SPEED_MPS` |
+| `speed_mps` | 0.3 | Target speed, must be > 0 and <= `MAX_SPEED_MPS` |
 | `w_guide` | 0.3 | TEB weight for the global guide, must be >= 0 |
 | `w_obstacle` | 10.0 | TEB weight for obstacles, must be >= 0 |
 | `planner` | `astar` | Global planner: `astar`, `dstar` or `rrt` |
+| `iterations` | 100 | TEB finite-difference iterations, must be > 0 |
+| `horizon_steps` | 10 | TEB horizon, 1 to 10 |
 
 Invalid arguments print `RESULT FAIL invalid <name> argument '<value>'`.
 
@@ -80,44 +83,57 @@ cycle t x y theta status dist_goal clearance
 The run ends with exactly one `RESULT` line:
 
 - `RESULT SUCCESS cycles=<n> final <x> <y> <theta>`: goal reached.
-- `RESULT FAIL max cycles (500) reached without goal, ...`: goal not reached.
+- `RESULT FAIL max cycles (800) reached without goal, ...`: goal not reached.
 - `RESULT FAIL wall clearance at cycle ...`: the robot came inside the wall clearance.
 - `RESULT FAIL status <n> at cycle ...`: the core returned a non-`Valid` status.
 - `RESULT FAIL initialize`: the core refused to initialize (see the note above).
 
 ## Results with the approved values (`-O2`)
 
-Command: `wall_sim 0.4 0.3 10 <planner>` (0.4 m/s target, TEB weights 0.3 and
-10, 500-cycle limit). These are the reproducible outcomes; no budget was raised
-to obtain them.
+Command: `wall_sim 0.3 0.3 10 <planner>` (0.3 m/s target, TEB weights 0.3 and
+10, 800-cycle limit). These are the reproducible outcomes; no physical value was
+weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=314 final 7.957602024 7.826906681 1.297009230` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT SUCCESS cycles=322 final 7.922506332 7.837221622 1.169487238` | Reaches the 0.2 m goal tolerance |
-| `rrt` | `RESULT SUCCESS cycles=340 final 7.944367409 7.836927891 1.236014605` | Reaches the 0.2 m goal tolerance |
+| `astar` | `RESULT SUCCESS cycles=545 final 7.943369389 7.832710266 1.451394320` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT FAIL status 1 at cycle 201` | `NoPath` at the wall corner; see the limitation below |
+| `rrt` | `RESULT SUCCESS cycles=426 final 7.943078041 7.829468727 1.187665224` | Reaches the 0.2 m goal tolerance |
 
 The `dstar` run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
 `docs/method_algorithms.md`; the physical clearance check remains
-`ROBOT_RADIUS_M = 0.30 m`. The `rrt` run uses the straight-line shortcut,
-reserved exact-goal slot, and backward line-of-sight pull. A* at 0.5 m/s still
-fails before reaching the goal: `RESULT FAIL wall clearance at cycle 87 pose
-5.013302326 1.664465666 0.473239183`.
+`ROBOT_RADIUS_M = 0.30 m` and the final soft target is 0.45 m. At the updated
+0.39 rad steering limit, the D*-Lite guide reaches the inside of the wall-end
+corner near (4.428, 1.988), where the local planner cannot find a feasible
+trajectory; it returns `NoPath` at cycle 201. Raising the target from 0.41 m to
+0.45 m moved the failure from cycle 200 to 201 but did not make the route
+trackable. This is reported as a limitation, not hidden by raising a weight or
+weakening the radius. The `rrt` run uses the
+straight-line shortcut, reserved exact-goal slot, and backward line-of-sight
+pull. A* needs 545 cycles at the lower 0.3 m/s speed; the 800-cycle harness
+limit is required for that run.
 
 `clearance` is distance to the wall minus `ROBOT_RADIUS_M`, so a positive value
 means the robot circle is still outside the wall. The harness fails when it
 falls below the separate 0.05 m margin. A `NoPath` result is a pipeline status,
 not a wall-clearance failure.
 
-## TEB weight diagnostic
+## TEB option diagnostic
 
-With `w_obstacle = 10`, raising `w_guide` does not improve the D* result:
+The optional settings `iterations = 20`, `horizon_steps = 6` were tested with
+`wall_sim 0.3 0.3 10 <planner> 20 6`. They did not complete a run:
 
-| Planner | `w_guide = 1.0` | `w_guide = 3.0` |
-| --- | --- | --- |
-| `dstar` | wall clearance at cycle 377 | 500-cycle limit, final (1.0255, 1.0000) |
-| `rrt` | success, 419 cycles | 500-cycle limit, final (4.7299, 1.0794) |
+| Planner | Outcome |
+| --- | --- |
+| `astar` | `RESULT FAIL status 1 at cycle 148` |
+| `dstar` | `RESULT FAIL status 1 at cycle 188` |
+| `rrt` | `RESULT FAIL status 4 at cycle 106` |
+
+The option is retained for tuning experiments, but these settings are not
+recommended as a passing hardware configuration. The default is 100 iterations
+and 10 horizon steps.
 
 The default `w_guide = 0.3` run is the accepted baseline; no TEB weight was
-changed in the harness for the passing D*/RRT results.
+changed in the harness for the RRT result, and the D*-Lite baseline remains a
+reported failure at these physical values.

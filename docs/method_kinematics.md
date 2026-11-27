@@ -28,7 +28,7 @@ yaw_rate = (speed * tan(steering)) / WHEELBASE_M
 
 Two limits apply:
 
-- The steering magnitude must be below a right angle, because `tan(δ)` is unbounded at `±π/2`. The guard requires `0 < MAX_STEER_RAD < π/2`. `MAX_STEER_RAD` is configured as `PH-0002` (π/4 rad).
+- The steering magnitude must be below a right angle, because `tan(δ)` is unbounded at `±π/2`. The guard requires `0 < MAX_STEER_RAD < π/2`. `MAX_STEER_RAD` is configured as `PH-0002` (0.39 rad, approximately 22 degrees).
 - At `v = 0`, the model predicts no yaw change, so a stationary robot cannot rotate in place. [FROM: the model equation, not a measured property.]
 
 The turn radius that follows from this relation is `WHEELBASE_M / tan(δ)`. The minimum turn radius is therefore `WHEELBASE_M / tan(MAX_STEER_RAD)`. It is derived, not stored, so the two values cannot disagree. The former value `PH-0003` was dropped for this reason. [FROM: UNKNOWNS.md PH-0003]

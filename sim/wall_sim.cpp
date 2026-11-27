@@ -56,14 +56,17 @@ const std::size_t kN = static_cast<std::size_t>(std::lround(
 constexpr real kOrigin = 0.0F;      // m; map-frame position of cell (0, 0)
 constexpr double kDt = 0.1;         // s [FROM: user answer]
 constexpr real kGoalTol = 0.2F;     // m [FROM: user answer]
-constexpr int kMaxCycles = 500;     // [FROM: user answer]
+// The 0.3 m/s target needs a longer run than the original 0.4 m/s scenario;
+// 800 cycles gives the same 80 s of simulated time without changing the
+// physical limits [FROM: hardware feedback, current task].
+constexpr int kMaxCycles = 800;
 // Default TEB target speed (m/s). Overridden by the optional speed argument.
-// The unmodified run uses 0.4 m/s, the speed at which all three planners were
-// accepted [FROM: user decision, Phase B: 0.4 m/s].
-constexpr real kDefaultSpeed_mps = 0.4F;
+// The unmodified run uses 0.3 m/s, the measured maximum [FROM: lidcar hardware
+// measurement, current task].
+constexpr real kDefaultSpeed_mps = 0.3F;
 // Sim-only TEB weight defaults. The guide weight is 0.3 rather than the old
 // 1.0 so the 0.30 m robot steers wide of the wall corner instead of grazing it
-// at 0.4 m/s; the core itself supplies no weight defaults
+// at 0.3 m/s; the core itself supplies no weight defaults
 // [FROM: user decision, final run].
 constexpr real kDefaultWGuide = 0.3F;
 constexpr real kDefaultWObstacle = 10.0F;  // [ASSUMED: prior make_teb_config value]
@@ -79,8 +82,10 @@ constexpr int kBeams = 180;         // [FROM: user answer]
 constexpr real kAlphaMin = -1.57F; // rad [FROM: user answer]
 constexpr real kAlphaMax = 1.57F;  // rad [FROM: user answer]
 constexpr real kPi = 3.14159265358979323846F;
-// TEB horizon used by the sim. Its decision buffers are sized from it.
+// TEB horizon used by the sim. Its decision buffers are sized from it. The
+// optional CLI horizon must not exceed this value; 6 is the Q7 recommendation.
 constexpr std::size_t kTebHorizon = 10;
+constexpr std::size_t kDefaultTebIterations = 100;
 
 const Point2D kStart{1.0F, 1.0F};   // m [FROM: user answer]
 const Point2D kGoal{kGoalExtent_m, kGoalExtent_m};  // m [FROM: user answer]
@@ -135,9 +140,12 @@ std::vector<LidarPoint> scan(const Pose2D& p) {
                                           std::numeric_limits<real>::infinity());
     const real c = std::cos(p.theta);
     const real s = std::sin(p.theta);
-    const real ox = p.x + c * LIDAR_MOUNT_X_M - s * LIDAR_MOUNT_Y_M;
-    const real oy = p.y + s * LIDAR_MOUNT_X_M + c * LIDAR_MOUNT_Y_M;
-    const real mount_angle = p.theta + LIDAR_MOUNT_THETA_RAD;
+    const real mount_x = static_cast<real>(LIDAR_MOUNT_X_M);
+    const real mount_y = static_cast<real>(LIDAR_MOUNT_Y_M);
+    const real mount_theta = static_cast<real>(LIDAR_MOUNT_THETA_RAD);
+    const real ox = p.x + c * mount_x - s * mount_y;
+    const real oy = p.y + s * mount_x + c * mount_y;
+    const real mount_angle = p.theta + mount_theta;
     std::vector<LidarPoint> pts;
     pts.reserve(kBeams);
     for (int i = 0; i < kBeams; ++i) {
@@ -182,12 +190,14 @@ Sensors sensors_for_motion(const Pose2D& p, const Pose2D& q) {
 // TEB and global planner tuning: values carried over from the test
 // harness. [ASSUMED: not supplied by the user; horizon_steps and
 // weights are tunables, step_dt is set to the user's 0.1 s.]
-teb::TebConfig make_teb_config(real target_speed, real w_guide, real w_obstacle) {
+teb::TebConfig make_teb_config(real target_speed, real w_guide, real w_obstacle,
+                               std::size_t iterations = kDefaultTebIterations,
+                               std::size_t horizon = kTebHorizon) {
     teb::TebConfig tc{};
-    tc.horizon_steps = kTebHorizon;
+    tc.horizon_steps = horizon;
     tc.step_dt = kDt;
     tc.target_speed = target_speed;
-    tc.iterations = 100;
+    tc.iterations = iterations;
     tc.step_size = real(0.1);
     // The finite-difference step must stay above binary32 rounding noise in the
     // cost. The previous 1e-6 was sized for double and is below float
@@ -223,6 +233,8 @@ struct World {
     std::unique_ptr<bool[]> closed;
     std::vector<std::size_t> heap;
     std::vector<std::size_t> heap_slot;
+    std::vector<real> clearance_robot;
+    std::vector<real> clearance_smooth;
     // Persistent D*-Lite workspace.
     std::vector<real> dstar_g;
     std::vector<real> dstar_rhs;
@@ -254,6 +266,8 @@ struct World {
           closed(new bool[kN * kN]()),
           heap(kN * kN),
           heap_slot(kN * kN),
+          clearance_robot(kN * kN),
+          clearance_smooth(kN * kN),
           dstar_g(kN * kN),
           dstar_rhs(kN * kN),
           dstar_key1(kN * kN),
@@ -272,8 +286,11 @@ struct World {
           teb_cand(2 * kTebHorizon),
           teb_trajectory(kTebHorizon + 1) {}
 
-    Core make_core(real target_speed, real w_guide, real w_obstacle) {
-        const teb::TebConfig tc = make_teb_config(target_speed, w_guide, w_obstacle);
+    Core make_core(real target_speed, real w_guide, real w_obstacle,
+                   std::size_t iterations = kDefaultTebIterations,
+                   std::size_t horizon = kTebHorizon) {
+        const teb::TebConfig tc =
+            make_teb_config(target_speed, w_guide, w_obstacle, iterations, horizon);
         const global_planner::GlobalPlannerConfig pc = make_planner_config();
 
         map::GridMap fixed_map{Point2D{kOrigin, kOrigin}, kN, kN, fixed.data()};
@@ -288,6 +305,8 @@ struct World {
         ws.closed = closed.get();
         ws.heap = heap.data();
         ws.heap_slot = heap_slot.data();
+        ws.clearance_robot = clearance_robot.data();
+        ws.clearance_smooth = clearance_smooth.data();
         ws.dstar.capacity = kN * kN;
         ws.dstar.g_cost = dstar_g.data();
         ws.dstar.rhs = dstar_rhs.data();
@@ -330,7 +349,7 @@ struct World {
 
 int main(int argc, char** argv) {
     // Optional speed argument (m/s): wall_sim [speed_mps].
-    double speed = kDefaultSpeed_mps;
+    double speed = static_cast<double>(kDefaultSpeed_mps);
     if (argc > 1) {
         char* end = nullptr;
         speed = std::strtod(argv[1], &end);
@@ -340,8 +359,8 @@ int main(int argc, char** argv) {
         }
     }
     // Optional TEB weights: wall_sim [speed] [w_guide] [w_obstacle].
-    double w_guide = kDefaultWGuide;
-    double w_obstacle = kDefaultWObstacle;
+    double w_guide = static_cast<double>(kDefaultWGuide);
+    double w_obstacle = static_cast<double>(kDefaultWObstacle);
     if (argc > 2) {
         char* end = nullptr;
         w_guide = std::strtod(argv[2], &end);
@@ -371,9 +390,32 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    std::size_t teb_iterations = kDefaultTebIterations;
+    std::size_t teb_horizon = kTebHorizon;
+    if (argc > 5) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(argv[5], &end, 10);
+        if (end == argv[5] || *end != '\0' || parsed == 0 ||
+            parsed > std::numeric_limits<std::size_t>::max()) {
+            std::printf("RESULT FAIL invalid iterations argument '%s'\n", argv[5]);
+            return 2;
+        }
+        teb_iterations = static_cast<std::size_t>(parsed);
+    }
+    if (argc > 6) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(argv[6], &end, 10);
+        if (end == argv[6] || *end != '\0' || parsed == 0 ||
+            parsed > kTebHorizon) {
+            std::printf("RESULT FAIL invalid horizon argument '%s'\n", argv[6]);
+            return 2;
+        }
+        teb_horizon = static_cast<std::size_t>(parsed);
+    }
     World w;
     Core core = w.make_core(static_cast<real>(speed), static_cast<real>(w_guide),
-                            static_cast<real>(w_obstacle));
+                            static_cast<real>(w_obstacle), teb_iterations,
+                            teb_horizon);
     if (core.initialize() != Status::Valid) {
         std::printf("RESULT FAIL initialize\n");
         return 2;
@@ -386,17 +428,22 @@ int main(int argc, char** argv) {
 
     for (int k = 0; k < kMaxCycles; ++k) {
         const double t = static_cast<double>(k) * kDt;
-        const double dist_goal = std::hypot(kGoal.x - pose.x, kGoal.y - pose.y);
-        const double clearance = dist_to_wall(pose.x, pose.y) - ROBOT_RADIUS_M;
+        const real dist_goal = std::hypot(kGoal.x - pose.x, kGoal.y - pose.y);
+        const real clearance =
+            dist_to_wall(pose.x, pose.y) - static_cast<real>(ROBOT_RADIUS_M);
 
         if (clearance < kClearanceMargin) {
             std::printf("RESULT FAIL wall clearance at cycle %d pose %.9f %.9f %.9f\n", k,
-                        pose.x, pose.y, pose.theta);
+                        static_cast<double>(pose.x),
+                        static_cast<double>(pose.y),
+                        static_cast<double>(pose.theta));
             return 1;
         }
         if (dist_goal <= kGoalTol) {
-            std::printf("RESULT SUCCESS cycles=%d final %.9f %.9f %.9f\n", k, pose.x, pose.y,
-                        pose.theta);
+            std::printf("RESULT SUCCESS cycles=%d final %.9f %.9f %.9f\n", k,
+                        static_cast<double>(pose.x),
+                        static_cast<double>(pose.y),
+                        static_cast<double>(pose.theta));
             return 0;
         }
 
@@ -424,13 +471,18 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::printf("%d %.3f %.9f %.9f %.9f %d %.9f %.9f\n", k, t, pose.x, pose.y, pose.theta,
-                    static_cast<int>(out.status), dist_goal, clearance);
+        std::printf("%d %.3f %.9f %.9f %.9f %d %.9f %.9f\n", k, t,
+                    static_cast<double>(pose.x), static_cast<double>(pose.y),
+                    static_cast<double>(pose.theta),
+                    static_cast<int>(out.status),
+                    static_cast<double>(dist_goal),
+                    static_cast<double>(clearance));
         last = sensors_for_motion(pose, out.next_pose);
         pose = out.next_pose;
     }
 
     std::printf("RESULT FAIL max cycles (%d) reached without goal, final %.9f %.9f %.9f\n",
-                kMaxCycles, pose.x, pose.y, pose.theta);
+                kMaxCycles, static_cast<double>(pose.x),
+                static_cast<double>(pose.y), static_cast<double>(pose.theta));
     return 1;
 }

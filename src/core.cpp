@@ -69,19 +69,21 @@ Status sensor_freshness(const InputSnapshot& s) {
         if (!std::isfinite(age) || age < 0.0) {
             return Status::Fault;
         }
-        if (age > SENSOR_STALE_TIMEOUT_S) {
+        if (age > static_cast<double>(SENSOR_STALE_TIMEOUT_S)) {
             stale = true;
         }
     }
     // The LiDAR timestamp is checked only when a new sweep is delivered. A
-    // repeated sweep is the same measurement, already mapped, not stale data
-    // [FROM: user approval, Q3].
+    // repeated sweep is the same measurement, already mapped, not stale data.
+    // A newly delivered sweep may be stamped at its start; the longer LiDAR
+    // threshold covers a start-stamped approximately 5 s sweep
+    // [FROM: hardware feedback, current task].
     if (s.is_new_sweep) {
         const double age = s.timestamp - s.lidar_timestamp;
         if (!std::isfinite(age) || age < 0.0) {
             return Status::Fault;
         }
-        if (age > SENSOR_STALE_TIMEOUT_S) {
+        if (age > static_cast<double>(LIDAR_STALE_TIMEOUT_S)) {
             stale = true;
         }
     }
@@ -103,7 +105,8 @@ Status no_goal_guide(const InputSnapshot& snapshot, const teb::TebConfig& cfg,
         return Status::Fault;
     }
     const Pose2D& p = snapshot.pose;
-    const real reach = static_cast<real>(MAX_SPEED_MPS * cfg.step_dt) *
+    const real reach = static_cast<real>(MAX_SPEED_MPS) *
+                       static_cast<real>(cfg.step_dt) *
                        static_cast<real>(cfg.horizon_steps);
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.theta) ||
         !std::isfinite(reach) || !(reach > real(0))) {

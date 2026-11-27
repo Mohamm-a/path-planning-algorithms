@@ -38,6 +38,8 @@ struct Fixture {
     std::vector<std::size_t> parent = std::vector<std::size_t>(kCells);
     std::vector<std::size_t> heap = std::vector<std::size_t>(kCells);
     std::vector<std::size_t> slot = std::vector<std::size_t>(kCells);
+    std::vector<real> clearance_robot = std::vector<real>(kCells);
+    std::vector<real> clearance_smooth = std::vector<real>(kCells);
     std::unique_ptr<bool[]> closed{new bool[kCells]()};
     std::vector<Point2D> waypoints = std::vector<Point2D>(kCells);
     std::vector<real> x = std::vector<real>(2 * kHorizon);
@@ -82,6 +84,8 @@ struct Fixture {
         ws.closed = closed.get();
         ws.heap = heap.data();
         ws.heap_slot = slot.data();
+        ws.clearance_robot = clearance_robot.data();
+        ws.clearance_smooth = clearance_smooth.data();
 
         teb::TebWorkspace tw{};
         tw.decision_capacity = x.size();
@@ -219,11 +223,56 @@ int test_grid_alias() {
     return fault_output(out) ? 0 : 1;
 }
 
+int test_stale_timeouts() {
+    Fixture f;
+    Core core = f.make();
+    if (core.initialize() != Status::Valid) {
+        std::printf("Q3 initialize failed\n");
+        return 1;
+    }
+
+    const Pose2D pose{2.0f, 2.0f, 0.0f};
+    const Point2D goal{3.0f, 2.0f};
+    InputSnapshot s = snapshot(10.0, pose, goal, true);
+    s.lidar_timestamp = 10.0;
+    Output out = core.step(s);
+    if (out.status != Status::Valid) {
+        std::printf("Q3 initial map status=%d\n", static_cast<int>(out.status));
+        return 1;
+    }
+
+    // A newly delivered sweep with a start-stamped 5.4 s age is accepted by the
+    // LiDAR-specific threshold, while a 5.6 s age is stale.
+    s = snapshot(20.0, pose, goal, true);
+    s.lidar_timestamp = 14.6;
+    out = core.step(s);
+    const bool accepted = out.status == Status::Valid;
+
+    s = snapshot(20.1, pose, goal, true);
+    s.lidar_timestamp = 14.5;
+    out = core.step(s);
+    const bool stale = out.status == Status::StaleSensor &&
+                       std::isnan(out.next_pose.x) &&
+                       std::isnan(out.next_pose.y) &&
+                       std::isnan(out.next_pose.theta);
+
+    // A repeated sweep is not age-checked and must not update the map.
+    s = snapshot(21.0, pose, goal, false);
+    s.lidar_timestamp = 0.0;
+    out = core.step(s);
+    const bool repeated = out.status == Status::Valid;
+
+    std::printf("Q3 accepted=%d stale=%d repeated=%d\n", accepted ? 1 : 0,
+                stale ? 1 : 0, repeated ? 1 : 0);
+    return accepted && stale && repeated ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
     const int failures = test_no_goal_cache() + test_horizon_bound() +
-                         test_teb_alias() + test_grid_alias();
+                         test_teb_alias() + test_grid_alias() +
+                         test_stale_timeouts();
     std::printf("RESULT %s failures=%d\n", failures == 0 ? "PASS" : "FAIL",
                 failures);
     return failures == 0 ? 0 : 1;

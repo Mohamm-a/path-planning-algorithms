@@ -47,7 +47,7 @@ vehicle validation.
 | Buffer | Contents |
 |---|---|
 | `teb::TebWorkspace` | decision vector, gradient, probe, candidate (`2 * horizon_steps` reals each) and `horizon_steps + 1` trajectory poses |
-| `global_planner::PlannerWorkspace` | `g_cost`, `parent`, `closed`, `heap`, `heap_slot` |
+| `global_planner::PlannerWorkspace` | `g_cost`, `parent`, `closed`, `heap`, `heap_slot`, and the two per-plan clearance caches |
 | `global_planner::WaypointBuffer` | global guide store |
 | four `map` grids | fixed borders, SLAM overlay, inflation, composed costmap |
 
@@ -70,11 +70,12 @@ When `is_new_sweep` is false:
 - `map_generation()` does not change, so the cached global plan stays valid.
 
 > **Important:** on the arrival cycle (`is_new_sweep == true`) the timestamp
-> **is** checked. **Stamp the completion time of the sweep.** The core processes
-> the sweep on delivery, so completion time leaves the age at about one control
-> cycle and `SENSOR_STALE_TIMEOUT_S` can stay small. Stamping the start time
-> would make a 5 s sweep appear 5 s old on arrival and force the threshold
-> above the sweep duration.
+> **is** checked against `LIDAR_STALE_TIMEOUT_S` (`PH-0023`, 5.5 s), not the
+> 1.0 s fast-sensor timeout. You may stamp either the start or the completion
+> time: a 5 s sweep stamped at its start is about 5 s old on delivery and still
+> fits the 5.5 s LiDAR budget. The 1.0 s `SENSOR_STALE_TIMEOUT_S` continues to
+> protect the pose, encoder, gyro and steering samples, so a late IMU or encoder
+> reading is still caught promptly.
 
 Two further consequences for your platform:
 
@@ -121,24 +122,24 @@ that the grid contains the start, the goal, the robot footprint plus
 that, larger cells reduce memory and A* work but coarsen the inflation
 boundary.
 
-With `real = float`, a 32-bit planner workspace is
+With `real = float`, a 32-bit A* planner workspace is
 
 ```text
-sizeof(real) + 3 * sizeof(size_t) + sizeof(bool) = 4 + 12 + 1 = 17 B/cell
+sizeof(real) + 3 * sizeof(size_t) + sizeof(bool) + 2 * sizeof(real)
+    = 4 + 12 + 1 + 8 = 25 B/cell
 ```
 
-plus four 1-byte grid layers, so **21 B/cell** in total. That is 4 B/cell less
-than the 21 B/cell workspace estimate in your §4.1 (which assumed `double`).
-Recalculating your table:
+The last two terms are the exact cell-clearance caches; they are allocated by
+the caller and required by every selected global planner. Adding four 1-byte
+grid layers gives **29 B/cell** in total. Recalculating your table:
 
-| Area | Cell | Cells | Workspace (17 B) | Grids (4 B) | Total |
+| Area | Cell | Cells | Workspace (25 B) | Grids (4 B) | Total |
 |---|---|---|---|---|---|
-| 10 × 10 m | 5 cm | 40 000 | 680 KB | 160 KB | ≈ 840 KB |
-| 10 × 10 m | 10 cm | 10 000 | 170 KB | 40 KB | ≈ 210 KB |
-| 5 × 5 m | 10 cm | 2 500 | 43 KB | 10 KB | ≈ 53 KB |
+| 10 × 10 m | 5 cm | 40 000 | 1 000 KB | 160 KB | ≈ 1.16 MB |
+| 10 × 10 m | 10 cm | 10 000 | 250 KB | 40 KB | ≈ 290 KB |
+| 5 × 5 m | 10 cm | 2 500 | 63 KB | 10 KB | ≈ 73 KB |
 
-All three fit your 8 MB PSRAM; the 5 cm map drops from your ≈1.0 MB to
-≈840 KB. The core does not care which row you choose; we have no scenario that
+All three fit your 8 MB PSRAM. The core does not care which row you choose; we have no scenario that
 sets a minimum.
 
 ## Q7 — step time and TEB settings
@@ -154,6 +155,33 @@ What the refactor removes is specific and structural:
 - the zero-allocation TEB removes per-cycle heap work and its fragmentation.
 
 Neither is a measured speedup, and neither alone proves the budget.
+
+The proposed `iterations = 20`, `horizon_steps = 6` option was added to
+`wall_sim` and tested at the approved physical values. It did **not** pass any
+of the three planner runs: A* returned `NoPath` at cycle 148, D*-Lite at cycle
+188, and RRT at cycle 106. It is therefore not reported as a recommended
+hardware setting. The default `wall_sim` configuration remains 100 iterations
+and 10 horizon steps.
+
+**TEB recommendation:** keep the verified 100-iteration, 10-step configuration;
+do not ship the reduced 20/6 setting based on this test.
+
+### Floating-point contraction limitation
+
+The production `-O2` verification does not enable `-ffp-contract=fast`. A
+separate diagnostic build with that flag produced a different closed-loop
+outcome: A* returned `NoPath` at cycle 330, D*-Lite failed at the wall corner
+(cycle 209 with the earlier 0.41 m target, cycle 211 with the final 0.45 m
+target), while RRT still succeeded in 419 cycles. The strict build with the
+same source and physical values passes A* and RRT.
+
+This is a **known limitation of compiler floating-point contraction on the
+target architecture**: FMA contraction changes the last bits of the geometry
+and cost calculations, and at this steering limit that is enough to change
+whether the guide is trackable. It is not hidden by loosening
+`ROBOT_RADIUS_M`, and no source-level fix is claimed. The ESP32 build must use
+the same contraction mode as the verification build, or be revalidated with
+the measured results above.
 
 The knobs you may reduce are runtime configuration, not code changes:
 `TebConfig::horizon_steps` and `TebConfig::iterations` dominate the cost, which
@@ -183,11 +211,13 @@ supplied pose, and a 5 s sweep gives the car more time to move during one scan.
 - our CMake, tests and `wall_sim` keep working;
 - the repository stays readable to everyone who builds the car.
 
-Your pin `43025eb` is an ancestor of `760412d`. **Pin `760412d`:** it contains
-the float geometry, the zero-allocation TEB, the sweep gating, the
-`v_cmd`/`delta_cmd` output, the resolved 17 physical values, and the Phase B
-safety and robustness fixes. It is ready for your step 2 ESP32 timing test.
-If the timing test forces code changes, they will land as a new reviewed commit
+Your earlier pin `43025eb` is an ancestor of `760412d`, which contains the float
+geometry, the zero-allocation TEB, the sweep gating, the `v_cmd`/`delta_cmd`
+output, and the earlier Phase B safety and robustness fixes. The hardware
+feedback values and the clearance cache in this change are newer than
+`760412d`; review and pin the exact commit that contains them before the step 2
+ESP32 timing test. If the timing test forces code changes, they will land as a
+new reviewed commit
 rather than a moving branch.
 
 The pin is the last code-and-test commit; later documentation-only commits do
@@ -284,6 +314,6 @@ against your encoder convention.]
   storage alive for the lifetime of `Core`, and do not alias the four grids or
   the TEB arrays.
 - The four grids must share `origin`, `width` and `height`.
-- The 17 physical values are compiled in; override them only through a
+- The 18 physical values are compiled in; override them only through a
   reviewed build. `initialize()` returns `Fault` if an override is outside its
   valid range, and `step()` refuses to run before a `Valid` `initialize()`.
