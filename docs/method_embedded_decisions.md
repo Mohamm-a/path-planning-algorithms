@@ -190,3 +190,27 @@ text could not be reviewed. What the code enforces is:
 
 If the original sections define different sharing rules, send their text and this
 table can be checked against them.
+
+## Future Work
+
+### TEB feasible initialization
+
+TEB's projected descent starts from one guess that holds the current steering
+angle. When that rollout already collides, the descent spends its whole
+iteration budget recovering and still stops short: at the `box/rrt` failure all
+100 iterations were accepted with the cost still falling, and the plan settled
+1.03 mm inside `ROBOT_RADIUS_M` [FROM: probe of `TebLocalPlanner::solve()`,
+recorded in `docs/hardware_integration.md`]. `planning_margin_m` at 0.03 m
+absorbs that gap; it does not remove it.
+
+Proposed fix, not implemented and not measured: seed the descent with a small,
+deterministic set of constant-curvature rollouts at the current speed — the
+current steering plus one step either side, for example — and start from the
+first collision-free one. That addresses the cause rather than the symptom, and
+if it lets the descent converge it would also let `planning_margin_m` go back
+down, recovering the clearance the margin currently costs.
+
+| # | Open point before adoption |
+| --- | --- |
+| 1 | Cost of the extra rollouts per cycle against the current iteration budget [UNKNOWN: not measured] |
+| 2 | Whether the accepted plans change enough to require re-certifying the 24-run acceptance matrix |
