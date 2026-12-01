@@ -168,7 +168,7 @@ function smooth_chain(chain):
 
 - `line_is_clear` walks the segment cell by cell (Bresenham) and requires `clearance >= ROBOT_RADIUS_M + PATH_SMOOTH_MARGIN_M` at every visited cell. D*-Lite and RRT call this same smoother, so their guides have the same clearance boundary.
 - `PATH_SMOOTH_MAX_SEGMENT_M` (`PH-0022`, 0.5 m) caps the length of one jump. It must be at least one cell diagonal, or the smoother cannot take a single grid step.
-- `PATH_SMOOTH_MARGIN_M` (`PH-0021`, 0.0 m) is the extra clearance. `0` is valid (footprint only).
+- `PATH_SMOOTH_MARGIN_M` (`PH-0021`, 0.0 m) is the extra clearance. `0` is valid (footprint only). A 0.05 m value was evaluated and reverted; see `docs/hardware_integration.md`, "Measured TEB cost". The margin is not the lever for TEB tracking error: it widens the guide, and the failure it was meant to fix missed the radius by 1.03 mm, which the smoother cannot reach.
 
 The result is a guide polyline. It is a topological guide, not a trajectory. [FROM: AGENTS.md §2]
 

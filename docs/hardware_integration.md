@@ -142,6 +142,26 @@ grid layers gives **29 B/cell** in total. Recalculating your table:
 All three fit your 8 MB PSRAM. The core does not care which row you choose; we have no scenario that
 sets a minimum.
 
+Your correction matches these numbers: 25 B/cell of workspace plus 4 B/cell of
+grids is 1.16 MB at 10 m × 10 m and 5 cm.
+
+**One correction of our own.** The 25 B/cell formula covers the A* arrays only.
+D*-Lite keeps its persistent repair state in the same caller-owned workspace and
+needs 26 B/cell more:
+
+| D*-Lite array | Bytes per cell, 32-bit |
+|---|---|
+| `g_cost`, `rhs`, `key1`, `key2` | 16 (4 × `real`) |
+| `heap`, `heap_slot` | 8 (2 × `size_t`) |
+| `previous_map` | 1 (`CellState`) |
+| `dirty` | 1 (`bool`) |
+
+So D*-Lite is **51 B/cell** of workspace, or 55 B/cell with the four grid
+layers: about **2.2 MB** at 10 m × 10 m and 5 cm, not 1.16 MB. A* and RRT stay
+at 25 B/cell. All of them still fit your 8 MB PSRAM; only the D*-Lite row of
+the table above changes. [FROM: the `DStarWorkspace` fields in
+`include/core/stages/global_planner_manager.hpp`.]
+
 ## Q7 — step time and TEB settings
 
 **No timing is claimed.** We have not measured `step()` on the ESP32-S3, and the
@@ -156,6 +176,30 @@ What the refactor removes is specific and structural:
 
 Neither is a measured speedup, and neither alone proves the budget.
 
+### Measured TEB cost, host x86-64
+
+The obstacle term was the bottleneck: 12 cost evaluations per iteration, each
+scanning roughly 200 cells per pose. TEB now builds an exact Euclidean
+clearance distance field once per `solve()` (Felzenszwalb–Huttenlocher) and
+calls `map::clearance()` only where the field cannot prove the pose is already
+clear of the robot radius. The guide term works in squared distances and skips
+segments by bounding box.
+
+Mean `step()` over the wall run, median of three runs on the same machine:
+
+| Planner | Before | After | Ratio |
+|---|---|---|---|
+| A* | 5.12 ms | 2.66 ms | 1.9× |
+| D*-Lite | 4.04 ms | 1.64 ms | 2.5× |
+| RRT | 2.83 ms | 3.36 ms | 0.84× |
+
+The RRT column is slower because its node budget rose from 1000 to 4000 in the
+same change; its TEB share fell like the others. These are host numbers and say
+nothing about the ESP32-S3; they bound the algorithmic gain only. The field
+costs one pass over the grid per cycle and needs three caller-owned buffers:
+`clearance_field` (one real per cell), plus 1-D scratch of
+`2 × max(width, height) + 2` reals and `max(width, height)` indices.
+
 The proposed `iterations = 20`, `horizon_steps = 6` option was added to
 `wall_sim` and tested at the approved physical values. It did **not** pass any
 of the three planner runs: A* returned `NoPath` at cycle 148, D*-Lite at cycle
@@ -168,22 +212,82 @@ shorter than the configured horizon.
 (10 steps for short guides); do not ship the reduced 20/6 setting based on this
 test.
 
-### Floating-point contraction limitation
+### Floating-point contraction and ULP sensitivity
 
-The production `-O2` verification does not enable `-ffp-contract=fast`. A
-separate diagnostic build with that flag produced a different closed-loop
-outcome: A* returned `NoPath` at cycle 330, D*-Lite failed at the wall corner
-(cycle 209 with the earlier 0.41 m target, cycle 211 with the final 0.45 m
-target), while RRT still succeeded in 419 cycles. The strict build with the
-same source and physical values passes A* and RRT.
+You were right that the wall scenario is not a usable acceptance test. It fails
+on sub-ULP differences, and no amount of tuning makes a tight-gap scenario
+insensitive to them. The measurements below are host x86-64 with the approved
+physical values, taken 2026-12-01.
 
-This is a **known limitation of compiler floating-point contraction on the
-target architecture**: FMA contraction changes the last bits of the geometry
-and cost calculations, and at this steering limit that is enough to change
-whether the guide is trackable. It is not hidden by loosening
-`ROBOT_RADIUS_M`, and no source-level fix is claimed. The ESP32 build must use
-the same contraction mode as the verification build, or be revalidated with
-the measured results above.
+`wall_sim 0.3 0.3 10 <planner>`, four builds of the same commit:
+
+| Build | A* | D*-Lite | RRT |
+|---|---|---|---|
+| `-O2` (compiler default contraction) | success | success | success |
+| `-O0` (same contraction) | success | success | success |
+| `-O2 -ffp-contract=off` | success | **fail** | success |
+| `-O0 -ffp-contract=off` | success | **fail** | success |
+
+The result is identical across optimisation levels and changes with the
+contraction mode. Contraction changes the last bits of the geometry, the cost
+sums and the tie-breaks between equal-cost grid neighbours; near the wall
+corner that is enough to change whether the guide is trackable.
+
+**The rule is therefore:** the host regression build and the ESP32 build must
+use the **same `-ffp-contract` mode**. Matching the mode makes the result
+reproducible; matching only the optimisation level does not. The verification
+build for the numbers in this repository uses the compiler default, with no
+`-ffp-contract=fast`.
+
+`sim/acceptance_sim` is the scenario to certify against, not the wall. It is
+built so no boolean decision sits within 0.1 m of its threshold, and its
+outcome is independent of the optimisation level. One case is still sensitive
+to the contraction mode, described below:
+
+| Build | corridor A* / D* / RRT | box A* / D* / RRT |
+|---|---|---|
+| `-O2`, contraction on | pass / pass / pass | pass / pass / pass |
+| `-O0`, contraction on | pass / pass / pass | pass / pass / pass |
+| `-O2 -ffp-contract=off` | pass / pass / pass | pass / pass / pass |
+| `-O0 -ffp-contract=off` | pass / pass / pass | pass / pass / pass |
+| status trace hash | identical in all four | identical within a mode |
+
+All 24 runs pass. The status trace is identical between `-O0` and `-O2` in every
+case; the box traces differ between contraction modes but both runs pass, which
+is the agreed criterion (same status every cycle, final pose within one cell).
+
+> **Resolved — box / RRT under `-ffp-contract=off`.** With contraction off the
+> RRT tree differs, the guide rounds the block more tightly, and TEB's final
+> rollout gate used to return `NoPath` at cycle 303. Measured at the gate, the
+> accepted trajectory was **1.03 mm** inside `ROBOT_RADIUS_M` — about 30 000
+> times one ULP. That is an optimizer limit, not a rounding comparison, so no
+> tolerance could be sized to absorb it.
+>
+> The cause is that the descent is **iteration-limited**: a probe at the failing
+> cycle showed all 100 iterations accepted, with the cost still falling when the
+> budget ran out (`j` 0.03656 → 0.03480). TEB converges to the edge of whatever
+> clearance it is asked for, and stops a fraction of a millimetre short.
+>
+> `TebConfig::planning_margin_m` now makes the optimizer aim
+> `ROBOT_RADIUS_M + margin` while the final gate still enforces
+> `ROBOT_RADIUS_M` exactly. The margin is **0.03 m**: 0.02 was still short by
+> 20.6 mm and left the `box/rrt` failure in place; 0.05 fixed it but made the
+> wall A* run miss the goal inside 800 cycles. The hard safety boundary is
+> unchanged — the margin only biases the cost, it never moves the limit.
+
+Source-level changes made in this task to remove the fatal-at-one-ULP
+comparisons, none of which widens `ROBOT_RADIUS_M`:
+
+- D*-Lite's final consistency test is relative (`1e-5`) instead of exact
+  equality. The search loop and path extraction stay exact, because a tolerant
+  termination leaves an inconsistent cost field and regressed the wall run to a
+  1.5 m goal overshoot.
+- Clearance comparisons in D*-Lite, RRT and `line_is_clear` accept a `1e-5` m
+  tolerance, so a pose one ULP inside the radius is not rejected.
+- TEB's input-limit guard accepts a `1e-5` relative overshoot. The odometry
+  stage reconstructs speed from encoder RPM, so a speed that sat exactly at
+  `MAX_SPEED_MPS` can return one ULP above it; that used to be a fatal `Fault`.
+  The projection still clamps to the exact limit, so no command changes.
 
 The knobs you may reduce are runtime configuration, not code changes:
 `TebConfig::horizon_steps` and `TebConfig::iterations` dominate the cost, which
@@ -227,6 +331,17 @@ not change the core behaviour covered by that pin.
 
 **Section 6 (float check):** the double-width comparison is deprecated and is
 not a release criterion. The production build is float.
+
+## `main` branch SLAM prototype
+
+**Confirmed: do not merge it.** `docs/src/SLAM.cpp` exists only on `main`, added
+by commit `98c0208` ("SLAM + README"). It is absent from `build`, it is not
+referenced by any target in `CMakeLists.txt`, and it is not included by any
+header. It is an unintegrated prototype, not a stage of the core.
+
+The SLAM that the pipeline actually uses is the caller-owned ray-cast overlay in
+`map_manager` (`LayerKind::SlamOverlay`), which is unrelated to that file and is
+shipped on `build`. Treat the `main` file as design notes only.
 
 ## Double regression (deprecated)
 

@@ -47,6 +47,9 @@ struct Fixture {
     std::vector<real> probe = std::vector<real>(2 * kHorizon);
     std::vector<real> cand = std::vector<real>(2 * kHorizon);
     std::vector<Pose2D> trajectory = std::vector<Pose2D>(kHorizon + 1);
+    std::vector<real> field = std::vector<real>(kCells);
+    std::vector<real> field_scratch = std::vector<real>(2 * kN + 2);
+    std::vector<std::size_t> field_index = std::vector<std::size_t>(kN);
 
     teb::TebConfig teb_config(std::size_t horizon = kHorizon) const {
         teb::TebConfig c{};
@@ -95,6 +98,12 @@ struct Fixture {
         tw.cand = cand.data();
         tw.trajectory_capacity = trajectory.size();
         tw.trajectory = trajectory.data();
+        tw.field_capacity = field.size();
+        tw.clearance_field = field.data();
+        tw.field_scratch_capacity = field_scratch.size();
+        tw.field_scratch = field_scratch.data();
+        tw.field_index_capacity = field_index.size();
+        tw.field_index = field_index.data();
 
         return Core(
             teb_config(horizon), planner_config(),

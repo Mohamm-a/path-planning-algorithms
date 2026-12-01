@@ -27,6 +27,32 @@ using map::CellState;
 
 constexpr std::size_t kNoCell = std::numeric_limits<std::size_t>::max();
 
+// Numerical tolerances for decision boundaries [FROM: Phase A approval,
+// C1-C3]. They bound binary32 rounding, not geometry: 1e-5 is roughly 80 ULP
+// at unit cost, while the smallest real difference between two distinct path
+// costs is one clearance step (kDstarClearanceWeight times one cell of
+// clearance, order 1.0 cell units). An exact `==` on a summed float cost turns
+// a last-bit difference into a fatal Status::NoPath; a tolerance does not.
+constexpr real kCostTolerance = real(1e-5F);
+constexpr real kClearanceTolerance = real(1e-5F);
+
+// a == b up to rounding. Non-finite costs compare only to themselves.
+// Applied to the final consistency check only: the search loop and the path
+// extraction stay exact, because a tolerant ordering would change which route
+// the planner produces, not just whether a rounding difference is fatal.
+bool cost_equal(real a, real b) {
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+        return a == b;
+    }
+    const real scale = std::max({real(1), std::fabs(a), std::fabs(b)});
+    return std::fabs(a - b) <= kCostTolerance * scale;
+}
+
+// Inside the robot radius only when clearly inside it, not one ULP in.
+bool inside_radius(real clearance, real radius) {
+    return clearance < radius - kClearanceTolerance;
+}
+
 // Cost of a diagonal step, in cell units. Orthogonal steps cost 1.
 // [FROM: standard 8-connected grid geometry]
 constexpr real kDiagonalCost = real(1.4142135623730951);
@@ -205,8 +231,9 @@ bool line_is_clear(const map::GridMap& grid, std::size_t from,
     for (;;) {
         const std::size_t cell = static_cast<std::size_t>(y) * grid.width +
                                  static_cast<std::size_t>(x);
-        if (cached_cell_clearance(grid, cell, radius, cache,
-                                  grid.width * grid.height) < radius) {
+        if (inside_radius(cached_cell_clearance(grid, cell, radius, cache,
+                                                grid.width * grid.height),
+                          radius)) {
             return false;
         }
         if (x == x1 && y == y1) {
@@ -601,6 +628,11 @@ Status dstar_compute_shortest_path(const map::GridMap& grid,
         const std::size_t top = d.heap[0];
         const real top_k1 = d.key1[top];
         const real top_k2 = d.key2[top];
+        // The search loop stays exact. A tolerant termination leaves g and rhs
+        // inconsistent by up to the tolerance, and dstar_extract then descends a
+        // field that is not a shortest-path field. The wall run regressed to a
+        // 1.5 m goal overshoot when this comparison was tolerant
+        // [FROM: Phase B trace, current task].
         const bool top_before =
             top_k1 < start_k1 || (top_k1 == start_k1 && top_k2 < start_k2);
         if (!top_before && d.rhs[d.start_cell] == d.g_cost[d.start_cell]) {
@@ -671,7 +703,7 @@ Status dstar_compute_shortest_path(const map::GridMap& grid,
         !std::isfinite(d.rhs[d.start_cell])) {
         return Status::NoPath;
     }
-    if (d.g_cost[d.start_cell] != d.rhs[d.start_cell]) {
+    if (!cost_equal(d.g_cost[d.start_cell], d.rhs[d.start_cell])) {
         return Status::NoPath;
     }
     return Status::Valid;
@@ -840,8 +872,8 @@ public:
             return no_path;
         }
         // The physical start and goal must have the same clearance TEB uses.
-        if (map::clearance(map, start, robot_radius) < robot_radius ||
-            map::clearance(map, goal, robot_radius) < robot_radius) {
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
+            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
             return no_path;
         }
 
@@ -1000,8 +1032,8 @@ public:
             map.cells[goal_cell] == CellState::Unknown) {
             return no_path;
         }
-        if (map::clearance(map, start, robot_radius) < robot_radius ||
-            map::clearance(map, goal, robot_radius) < robot_radius) {
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
+            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
             return no_path;
         }
 
@@ -1029,8 +1061,8 @@ public:
             map.cells[goal_cell] != CellState::Free) {
             return no_path;
         }
-        if (map::clearance(map, start, robot_radius) < robot_radius ||
-            map::clearance(map, goal, robot_radius) < robot_radius) {
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
+            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
             return no_path;
         }
 
@@ -1111,8 +1143,8 @@ public:
             map.cells[goal_cell] == CellState::Unknown) {
             return no_path;
         }
-        if (map::clearance(map, start, robot_radius) < robot_radius ||
-            map::clearance(map, goal, robot_radius) < robot_radius) {
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
+            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
             return no_path;
         }
 

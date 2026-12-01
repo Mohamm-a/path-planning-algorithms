@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -73,7 +74,9 @@ constexpr real kDefaultWObstacle = 10.0F;  // [ASSUMED: prior make_teb_config va
 constexpr real kClearanceMargin = 0.05F;  // m beyond robot radius [FROM: user answer]
 // RRT runtime values approved for the wall harness [FROM: user approval,
 // Part 2 Phase A]. They are tunables, not physical placeholders.
-constexpr std::size_t kRrtMaxNodes = 1000;
+// 4000 rather than 1000: the wall run exhausted the 1000-node budget before
+// threading the wall-end corner [FROM: Phase A approval, C4].
+constexpr std::size_t kRrtMaxNodes = 4000;
 constexpr real kRrtStepSize_m = 0.30F;
 constexpr real kRrtGoalTolerance_m = 0.20F;
 constexpr real kRrtGoalBias = 0.05F;
@@ -88,6 +91,15 @@ constexpr real kPi = 3.14159265358979323846F;
 // [FROM: Phase B trace, D*-Lite corner failure at horizon 10].
 constexpr std::size_t kTebHorizon = 12;
 constexpr std::size_t kDefaultTebIterations = 100;
+// TEB aims this far outside ROBOT_RADIUS_M so its own tracking error cannot put
+// the accepted plan inside the physical radius. The hard safety gate is
+// unchanged and stays at ROBOT_RADIUS_M [FROM: user decision, current task].
+//
+// 0.03 m rather than 0.02: the descent is iteration-limited (100 accepted steps
+// with the cost still falling), and at 0.02 it still landed 20.6 mm inside its
+// target, which failed box/rrt under -ffp-contract=off. 0.05 fixed that but
+// broke the wall A* run; 0.03 passes both [FROM: Phase B trace, current task].
+constexpr real kTebPlanningMargin_m = 0.03F;
 
 const Point2D kStart{1.0F, 1.0F};   // m [FROM: user answer]
 const Point2D kGoal{kGoalExtent_m, kGoalExtent_m};  // m [FROM: user answer]
@@ -210,6 +222,7 @@ teb::TebConfig make_teb_config(real target_speed, real w_guide, real w_obstacle,
     tc.w_speed = real(0.1);
     tc.w_accel = real(0.1);
     tc.w_steer_change = real(0.1);
+    tc.planning_margin_m = kTebPlanningMargin_m;
     return tc;
 }
 
@@ -257,6 +270,10 @@ struct World {
     std::vector<real> teb_probe;
     std::vector<real> teb_cand;
     std::vector<Pose2D> teb_trajectory;
+    // TEB clearance distance field [FROM: Phase A approval, A1].
+    std::vector<real> teb_field;
+    std::vector<real> teb_field_scratch;
+    std::vector<std::size_t> teb_field_index;
 
     World()
         : fixed(kN * kN, map::CellState::Free),  // no fixed obstacles; the wall is sensed
@@ -286,7 +303,10 @@ struct World {
           teb_grad(2 * kTebHorizon),
           teb_probe(2 * kTebHorizon),
           teb_cand(2 * kTebHorizon),
-          teb_trajectory(kTebHorizon + 1) {}
+          teb_trajectory(kTebHorizon + 1),
+          teb_field(kN * kN),
+          teb_field_scratch(2 * kN + 2),
+          teb_field_index(kN) {}
 
     Core make_core(real target_speed, real w_guide, real w_obstacle,
                    std::size_t iterations = kDefaultTebIterations,
@@ -341,6 +361,12 @@ struct World {
         tws.cand = teb_cand.data();
         tws.trajectory_capacity = teb_trajectory.size();
         tws.trajectory = teb_trajectory.data();
+        tws.field_capacity = teb_field.size();
+        tws.clearance_field = teb_field.data();
+        tws.field_scratch_capacity = teb_field_scratch.size();
+        tws.field_scratch = teb_field_scratch.data();
+        tws.field_index_capacity = teb_field_index.size();
+        tws.field_index = teb_field_index.data();
 
         global_planner::WaypointBuffer wb{waypoints.data(), waypoints.size()};
         return Core(tc, pc, fixed_map, slam_m, infl_m, comp_m, ws, tws, wb);
@@ -348,6 +374,24 @@ struct World {
 };
 
 }  // namespace
+
+// Host-side step timing, printed to stderr so the stdout table stays
+// parseable. Sim-only: the core itself never reads a clock [FROM: Phase A
+// approval, A8].
+struct StepTimer {
+    double total_s = 0.0;
+    double max_s = 0.0;
+    long steps = 0;
+    ~StepTimer() {
+        if (steps > 1) {
+            std::fprintf(
+                stderr,
+                "TIMING steps=%ld total_ms=%.1f mean_ms=%.3f max_ms=%.3f\n",
+                steps, total_s * 1000.0, total_s * 1000.0 / static_cast<double>(steps),
+                max_s * 1000.0);
+        }
+    }
+};
 
 int main(int argc, char** argv) {
     // Optional speed argument (m/s): wall_sim [speed_mps].
@@ -423,6 +467,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    StepTimer timer;
     Pose2D pose{kStart.x, kStart.y, real(0)};
     Sensors last{real(0), real(0), real(0)};  // robot starts at rest
     std::printf("planner %s\n", argc > 4 ? argv[4] : "astar");
@@ -467,7 +512,14 @@ int main(int argc, char** argv) {
         s.gyro_timestamp = t;
         s.steering_timestamp = t;
 
+        const auto step_begin = std::chrono::steady_clock::now();
         const Output out = core.step(s);
+        const double step_s = std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now() - step_begin)
+                                  .count();
+        timer.total_s += step_s;
+        timer.max_s = std::max(timer.max_s, step_s);
+        ++timer.steps;
         if (out.status != Status::Valid) {
             std::printf("RESULT FAIL status %d at cycle %d\n", static_cast<int>(out.status), k);
             return 1;

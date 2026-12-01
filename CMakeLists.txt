@@ -83,6 +83,13 @@ if(ROBOT_CORE_BUILD_SIM)
     add_executable(core_regression sim/core_regression.cpp)
     target_link_libraries(core_regression PRIVATE core_facade)
     target_compile_options(core_regression PRIVATE ${ROBOT_CORE_WARNINGS})
+
+    # Deterministic acceptance test: a straight corridor and a room with one
+    # block. Chosen so no decision sits near its threshold, which makes it
+    # usable as the ESP32 acceptance check [FROM: Phase A approval, B1-B8].
+    add_executable(acceptance_sim sim/acceptance_sim.cpp)
+    target_link_libraries(acceptance_sim PRIVATE core_facade)
+    target_compile_options(acceptance_sim PRIVATE ${ROBOT_CORE_WARNINGS})
 endif()
 
 # ---------------------------------------------------------------------------

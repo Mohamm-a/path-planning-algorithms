@@ -142,6 +142,27 @@ recommendation. The verified `wall_sim` setting is 100 iterations and 12
 horizon steps; TEB caps the effective horizon at 10 for guides shorter than the
 configured horizon.
 
+### TEB cost path
+
+The lidcar profile put 93 % of `clearance()` calls and 16 % of the time in
+TEB's cost function. Three changes were approved for the obstacle and guide
+terms [FROM: Phase A approval, A1-A7]:
+
+| Decision | Reason |
+|---|---|
+| Rebuild an exact clearance distance field every `solve()` | `clearance()` scans ~200 cells per pose; a field lookup is O(1). Rebuilding costs one pass over the grid and keeps the core free of cross-cycle cache state |
+| Call `clearance()` only when the field cannot prove the pose clear | The field at the cell centre bounds the pose clearance from below by half a diagonal. If `field >= radius + half_diag` the violation is exactly zero, so skipping the scan changes no cost |
+| Keep the final safety gate exact | 12 calls per cycle decide `NoPath`. Those stay on `map::clearance()` at exactly `ROBOT_RADIUS_M` |
+| Aim the descent at `ROBOT_RADIUS_M + planning_margin_m` (0.03 m) | The descent is iteration-limited: a failing cycle had all 100 iterations accepted with the cost still falling, and settled 1.03 mm inside its target. Aiming 0.03 m wider leaves the accepted plan outside the physical radius without adding iterations |
+| Squared guide distances, no `std::hypot` | TEB's guide cost is `dg²`, so the square root was never needed. This is a numerical re-baseline, accepted |
+| Bounding-box segment pruning | A segment whose box is farther than the best distance found cannot be nearest |
+
+The horizon is not a free parameter either: a 10-step preview could not see past
+the wall-end corner, which is why the sim runs 12 and TEB caps short guides at
+10. Measured host mean `step()` fell from 5.12 to 2.66 ms for A* and 4.04 to
+1.64 ms for D*-Lite on the wall run (median of three); RRT rose from 2.83 to
+3.36 ms because its node budget went from 1000 to 4000 in the same change.
+
 ## Q8 — pose source
 
 Deferred to the host. The core treats `snapshot.pose` as the localized

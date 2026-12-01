@@ -121,8 +121,17 @@
 #endif
 
 // PH-0021: clearance margin added to ROBOT_RADIUS_M when the global planner
-// smooths its path. Unit: m. 0.0 means footprint only.
-// Affects: global planner (path smoothing).
+// smooths its path. Unit: m.
+//
+// 0.0 means the guide is smoothed down to exactly ROBOT_RADIUS_M.
+//
+// A 0.05 m margin (one cell) was evaluated against the box/rrt
+// -ffp-contract=off failure and reverted: it left that failure unchanged at
+// cycle 303 and made box/astar fail at cycle 156 in the contraction-on builds.
+// The rejected trajectory missed the radius by 1.03 mm, not by 1 ULP, so a
+// smoother margin cannot reach it. The lever is TEB's own planning clearance,
+// not the guide's [FROM: Phase B trace, current task].
+// Affects: global planner (A*, D*-Lite and RRT path smoothing clearance).
 #ifndef PATH_SMOOTH_MARGIN_M
 #define PATH_SMOOTH_MARGIN_M 0.0
 #endif

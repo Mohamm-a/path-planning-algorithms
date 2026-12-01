@@ -1,7 +1,13 @@
-# wall_sim
+# Simulation harnesses
 
-End-to-end wall simulation for `core::Core`. It is an opt-in developer tool.
-It is not part of the core library and is not built by default.
+Three opt-in developer tools for `core::Core`. None is part of the core library
+and none is built by default:
+
+| Target | Purpose |
+| --- | --- |
+| `wall_sim` | End-to-end wall scenario; the historical baseline |
+| `core_regression` | Safety regression (C1, C3, L1, L2, Q3) |
+| `acceptance_sim` | Deterministic corridor and single-block acceptance test |
 
 ## Scenario
 
@@ -37,6 +43,8 @@ cmake -S . -B build -DROBOT_CORE_BUILD_SIM=ON \
         -DMAX_STEER_RATE_RADPS=<value> -DPATH_SMOOTH_MARGIN_M=<value> \
         -DPATH_SMOOTH_MAX_SEGMENT_M=<value>"
 cmake --build build --target wall_sim
+cmake --build build --target core_regression
+cmake --build build --target acceptance_sim
 ```
 
 > **Note:** The placeholders must be supplied in `CMAKE_CXX_FLAGS` so the
@@ -88,6 +96,11 @@ The run ends with exactly one `RESULT` line:
 - `RESULT FAIL status <n> at cycle ...`: the core returned a non-`Valid` status.
 - `RESULT FAIL initialize`: the core refused to initialize (see the note above).
 
+`wall_sim` and `acceptance_sim` also print a `TIMING steps=<n> total_ms=<t>
+mean_ms=<m> max_ms=<x>` line to **stderr** once the run ends. It is host
+wall-clock around `core.step()` only, for comparing TEB cost between builds;
+stdout stays parseable. The core never reads a clock.
+
 ## Results with the approved values (`-O2`)
 
 Command: `wall_sim 0.3 0.3 10 <planner>` (0.3 m/s target, TEB weights 0.3 and
@@ -96,9 +109,9 @@ weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=436 final 8.055170059 7.823122978 1.506041288` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT SUCCESS cycles=484 final 8.159127235 7.885018826 1.698387384` | Reaches the 0.2 m goal tolerance |
-| `rrt` | `RESULT SUCCESS cycles=426 final 7.943078041 7.829468727 1.187665224` | Reaches the 0.2 m goal tolerance |
+| `astar` | `RESULT SUCCESS cycles=450 final 8.079141617 7.827161789 1.218045950` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT SUCCESS cycles=492 final 8.191561699 8.037866592 2.115822077` | Reaches the 0.2 m goal tolerance |
+| `rrt` | `RESULT SUCCESS cycles=414 final 7.946414948 7.834885597 1.190207720` | Reaches the 0.2 m goal tolerance |
 
 The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
@@ -115,6 +128,57 @@ pull.
 means the robot circle is still outside the wall. The harness fails when it
 falls below the separate 0.05 m margin. A `NoPath` result is a pipeline status,
 not a wall-clearance failure.
+
+## Deterministic acceptance test
+
+`acceptance_sim` is the scenario to certify a build against. The wall above is
+kept as a baseline but is **not** an acceptance test: it flips on sub-ULP
+differences between builds, so it cannot certify an ESP32 build.
+
+```text
+acceptance_sim [corridor|box] [astar|dstar|rrt]
+```
+
+| Scenario | Geometry | Why it is robust |
+| --- | --- | --- |
+| `corridor` | 2 m wide, 5 m long straight corridor | No corner. 1.0 m to each wall on the centreline |
+| `box` | 8 m × 8 m room, one 1.2 m block on the diagonal | One detour decision, 3.4 m between block and wall |
+
+The obstacles sit in the fixed-borders layer, so every planner knows the map
+from cycle 0 and the run tests planning and tracking, not exploration. Pass
+criteria: every cycle `Valid`, goal reached inside the cycle cap, and the
+physical distance to every obstacle at or above `ROBOT_RADIUS_M + 0.05` m.
+
+Results at `-O2`:
+
+| Scenario | Planner | Cycles | Min clearance, m |
+| --- | --- | --- | --- |
+| `corridor` | `astar` | 166 | 0.572 |
+| `corridor` | `dstar` | 166 | 0.619 |
+| `corridor` | `rrt` | 163 | 0.684 |
+| `box` | `astar` | 334 | 0.090 |
+| `box` | `dstar` | 344 | 0.090 |
+| `box` | `rrt` | 460 | 0.134 |
+
+Each run ends with a `TRACE ... hash=` line over the per-cycle status. Compare
+that hash across builds; identical means the same status on every cycle. The
+per-cycle table is printed too, so a divergence can be located by diffing two
+runs.
+
+**Cross-build rule:** builds must match in `-ffp-contract`, not just in `-O`
+level. `-O0` and `-O2` agree exactly when the contraction mode matches.
+Measured 2026-12-01 on host x86-64:
+
+| Build | corridor | box |
+| --- | --- | --- |
+| contraction on | pass (3/3) | pass (3/3) |
+| contraction off | pass (3/3) | pass (3/3) |
+
+All 24 runs (2 scenarios × 3 planners × 4 builds) pass. `TebConfig::
+planning_margin_m` is set to 0.03 m by both harnesses: the optimizer aims that
+far outside `ROBOT_RADIUS_M` so a descent that stops a fraction of a
+millimetre short still leaves the accepted plan outside the physical radius.
+The hard safety gate is unchanged and uses `ROBOT_RADIUS_M` exactly.
 
 ## TEB option diagnostic
 

@@ -38,6 +38,12 @@ struct PoseView {
 // each hold 2 * horizon_steps reals; trajectory holds horizon_steps + 1 poses.
 // A smaller capacity, a null pointer, or two arrays that share storage returns
 // Status::Fault. No allocation occurs inside solve() [FROM: user approval, Q2].
+//
+// clearance_field, field_scratch and field_index back the per-solve clearance
+// distance field [FROM: Phase A approval, A1-A3]. field_scratch must hold the
+// contiguous copy and the lower-envelope boundaries of the two 1-D passes:
+// 2 * max(width, height) + 2 reals. field_index holds one 1-D lower-envelope
+// location array, so max(width, height) entries.
 struct TebWorkspace {
     std::size_t decision_capacity;  // reals available in each decision array
     real* x;                        // current decision vector
@@ -46,6 +52,16 @@ struct TebWorkspace {
     real* cand;                     // projected candidate step
     std::size_t trajectory_capacity;  // poses available in trajectory
     Pose2D* trajectory;               // rollout of the accepted decision vector
+
+    // Clearance distance field. One real per grid cell, rebuilt by every
+    // solve() from the costmap it is given; it is scratch, not cached state
+    // [FROM: Phase A approval, A1].
+    std::size_t field_capacity;  // cells available in clearance_field
+    real* clearance_field;       // cell clearance at every cell centre, m
+    std::size_t field_scratch_capacity;  // reals available in field_scratch
+    real* field_scratch;                 // 1-D transform copy and boundaries
+    std::size_t field_index_capacity;    // entries available in field_index
+    std::size_t* field_index;            // 1-D transform locations
 };
 
 // Runtime tuning. No defaults: the caller must supply every field. Invalid
@@ -63,6 +79,14 @@ struct TebConfig {
     real w_speed;               // >= 0; squared speed error to target_speed
     real w_accel;               // >= 0; squared speed change between steps
     real w_steer_change;        // >= 0; squared steering change between steps
+    // Extra clearance the optimizer aims for, on top of ROBOT_RADIUS_M. The
+    // obstacle cost and the field gate target
+    // `ROBOT_RADIUS_M + planning_margin_m`, so a plan that converges a fraction
+    // of a millimetre inside its target is still outside the physical radius.
+    // The final hard safety check is unchanged and uses ROBOT_RADIUS_M exactly,
+    // so this never widens the collision boundary [FROM: user decision, current
+    // task]. >= 0; 0 plans at the physical limit.
+    real planning_margin_m;     // m
 };
 
 // Local plan for one control cycle. Commands and trajectory are valid only
