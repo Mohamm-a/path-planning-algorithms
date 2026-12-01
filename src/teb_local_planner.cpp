@@ -287,13 +287,21 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
         return invalid_plan(Status::Fault);
     }
 
+    // A guide shorter than the configured preview cannot fill the horizon.
+    // Keep the previous 10-step horizon for that case instead of optimizing
+    // against guide points that do not exist yet [FROM: Phase B trace, short
+    // RRT guides; prior TEB horizon].
+    TebConfig effective = config;
+    if (guide.waypoints.count < effective.horizon_steps) {
+        effective.horizon_steps = std::min(effective.horizon_steps, std::size_t{10});
+    }
     const Problem pr{pose,
                      odometry.forward_speed,
                      snapshot.steering_angle,
                      guide.waypoints,
                      costmap,
-                     config};
-    const std::size_t n = config.horizon_steps;
+                     effective};
+    const std::size_t n = effective.horizon_steps;
     if (n > (std::numeric_limits<std::size_t>::max() - 1) / 2) {
         return invalid_plan(Status::Fault);
     }

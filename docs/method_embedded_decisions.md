@@ -138,7 +138,9 @@ evaluations for a horizon of `N` steps. `step_dt` is not free: it must equal
 `snapshot.dt`, so the horizon duration is `horizon_steps × dt`. The proposed
 `iterations = 20`, `horizon_steps = 6` option was tested in `wall_sim`; it did
 not complete any of the three planner runs, so it is not a passing hardware
-recommendation. The default remains 100 iterations and 10 horizon steps.
+recommendation. The verified `wall_sim` setting is 100 iterations and 12
+horizon steps; TEB caps the effective horizon at 10 for guides shorter than the
+configured horizon.
 
 ## Q8 — pose source
 

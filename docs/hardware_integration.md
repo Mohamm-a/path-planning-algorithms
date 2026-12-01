@@ -160,11 +160,13 @@ The proposed `iterations = 20`, `horizon_steps = 6` option was added to
 `wall_sim` and tested at the approved physical values. It did **not** pass any
 of the three planner runs: A* returned `NoPath` at cycle 148, D*-Lite at cycle
 188, and RRT at cycle 106. It is therefore not reported as a recommended
-hardware setting. The default `wall_sim` configuration remains 100 iterations
-and 10 horizon steps.
+hardware setting. The default `wall_sim` configuration is 100 iterations and
+12 horizon steps; TEB caps the effective horizon at 10 when the guide is
+shorter than the configured horizon.
 
-**TEB recommendation:** keep the verified 100-iteration, 10-step configuration;
-do not ship the reduced 20/6 setting based on this test.
+**TEB recommendation:** keep the verified 100-iteration, 12-step configuration
+(10 steps for short guides); do not ship the reduced 20/6 setting based on this
+test.
 
 ### Floating-point contraction limitation
 

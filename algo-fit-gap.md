@@ -113,8 +113,8 @@ would like to keep the navigation step at or below about 20–50 ms.
 The biggest wins are likely to be:
 
 - `float` instead of `double`;
-- fewer TEB iterations or a shorter horizon (the sim uses 100 iterations and 10 steps, with
-  finite-difference gradients);
+- fewer TEB iterations or a shorter horizon (the sim uses 100 iterations and 12 steps,
+  10 for short guides, with finite-difference gradients);
 - running the global planner less often than the local planner (`GLOBAL_PLANNER_REPLAN_PERIOD_S`).
 
 ## 5. How the code is shared

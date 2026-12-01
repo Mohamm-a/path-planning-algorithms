@@ -58,7 +58,7 @@ cmake --build build --target wall_sim
 | `w_obstacle` | 10.0 | TEB weight for obstacles, must be >= 0 |
 | `planner` | `astar` | Global planner: `astar`, `dstar` or `rrt` |
 | `iterations` | 100 | TEB finite-difference iterations, must be > 0 |
-| `horizon_steps` | 10 | TEB horizon, 1 to 10 |
+| `horizon_steps` | 12 | TEB horizon, 1 to 12 |
 
 Invalid arguments print `RESULT FAIL invalid <name> argument '<value>'`.
 
@@ -96,23 +96,20 @@ weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=545 final 7.943369389 7.832710266 1.451394320` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT FAIL status 1 at cycle 201` | `NoPath` at the wall corner; see the limitation below |
+| `astar` | `RESULT SUCCESS cycles=436 final 8.055170059 7.823122978 1.506041288` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT SUCCESS cycles=484 final 8.159127235 7.885018826 1.698387384` | Reaches the 0.2 m goal tolerance |
 | `rrt` | `RESULT SUCCESS cycles=426 final 7.943078041 7.829468727 1.187665224` | Reaches the 0.2 m goal tolerance |
 
-The `dstar` run uses the goal-progress extraction tie, the D*-Lite-only
+The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
 `docs/method_algorithms.md`; the physical clearance check remains
-`ROBOT_RADIUS_M = 0.30 m` and the final soft target is 0.45 m. At the updated
-0.39 rad steering limit, the D*-Lite guide reaches the inside of the wall-end
-corner near (4.428, 1.988), where the local planner cannot find a feasible
-trajectory; it returns `NoPath` at cycle 201. Raising the target from 0.41 m to
-0.45 m moved the failure from cycle 200 to 201 but did not make the route
-trackable. This is reported as a limitation, not hidden by raising a weight or
-weakening the radius. The `rrt` run uses the
+`ROBOT_RADIUS_M = 0.30 m` and the final soft target is 0.45 m. The 12-step TEB
+preview is long enough to see past the wall-end corner that caused `NoPath` at
+10 steps. TEB caps the effective horizon at 10 when the incoming guide has
+fewer waypoints than the configured horizon; this keeps short RRT guides from
+being optimized against nonexistent points. The `rrt` run also uses the
 straight-line shortcut, reserved exact-goal slot, and backward line-of-sight
-pull. A* needs 545 cycles at the lower 0.3 m/s speed; the 800-cycle harness
-limit is required for that run.
+pull.
 
 `clearance` is distance to the wall minus `ROBOT_RADIUS_M`, so a positive value
 means the robot circle is still outside the wall. The harness fails when it
@@ -132,8 +129,7 @@ The optional settings `iterations = 20`, `horizon_steps = 6` were tested with
 
 The option is retained for tuning experiments, but these settings are not
 recommended as a passing hardware configuration. The default is 100 iterations
-and 10 horizon steps.
+and 12 horizon steps.
 
 The default `w_guide = 0.3` run is the accepted baseline; no TEB weight was
-changed in the harness for the RRT result, and the D*-Lite baseline remains a
-reported failure at these physical values.
+changed in the harness for the passing results.

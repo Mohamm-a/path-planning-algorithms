@@ -83,8 +83,10 @@ constexpr real kAlphaMin = -1.57F; // rad [FROM: user answer]
 constexpr real kAlphaMax = 1.57F;  // rad [FROM: user answer]
 constexpr real kPi = 3.14159265358979323846F;
 // TEB horizon used by the sim. Its decision buffers are sized from it. The
-// optional CLI horizon must not exceed this value; 6 is the Q7 recommendation.
-constexpr std::size_t kTebHorizon = 10;
+// optional CLI horizon must not exceed this value. The 12-step preview lets
+// TEB see past the wall corner; short guides are capped to 10 inside TEB.
+// [FROM: Phase B trace, D*-Lite corner failure at horizon 10].
+constexpr std::size_t kTebHorizon = 12;
 constexpr std::size_t kDefaultTebIterations = 100;
 
 const Point2D kStart{1.0F, 1.0F};   // m [FROM: user answer]
