@@ -61,7 +61,7 @@ cycle. The host simulation delivers a fresh sweep every cycle, so it rebuilds on
 
 ## Configured physical values
 
-The 17 physical values are compile-time `#define`s in `include/core/placeholders.hpp` (for example `WHEELBASE_M`). They are approved and compiled in; every row is `RESOLVED` in `UNKNOWNS.md`.
+The 18 physical values are compile-time `#define`s in `include/core/placeholders.hpp` (for example `WHEELBASE_M`). They are approved and compiled in; every row is `RESOLVED` in `UNKNOWNS.md`.
 
 - Each value can be overridden with `-D` on the compiler command line or by defining it before the include.
 - Each value has a row in `UNKNOWNS.md` (`PH-xxxx`). Rows are append-only.

@@ -27,7 +27,7 @@ function predict_odometry(snapshot):
 
 ## 2. Map manager
 
-Source: `src/map_manager.cpp`. Three layers, composed with priority Occupied > Free > Unknown. [FROM: src/map_manager.cpp]
+Source: `src/map_manager.cpp`. Three layers, composed with priority Occupied > Free > Unknown, plus the clearance distance field that the local planner reads. [FROM: src/map_manager.cpp]
 
 `Core::step()` runs this stage only when `is_new_sweep` is true. On a repeated sweep it reuses the composed grid unchanged and skips the LiDAR age check, so a slow sensor does not stop the core between sweeps. [FROM: user approval, Q3]
 
@@ -82,6 +82,29 @@ function compose(fixed, slam, inflation):
         else: composed[i] = Unknown
 ```
 
+### 2d. Clearance distance field
+
+The map manager owns the clearance distance field; the local planner only reads
+it. [FROM: Phase A approval, Task 1]
+
+```text
+function rebuild_field(composed):
+    for each cell centre c:
+        field[c] = distance to the nearest cell that is not Free, bounded by
+                   the distance to the grid border
+        field[c] = field[c] - half_diagonal       # same reduction as clearance()
+
+after compose():
+    if first_success or composed_changed:
+        rebuild_field(composed)
+```
+
+- The transform is Felzenszwalb–Huttenlocher: two 1-D passes per axis, so the cost is linear in the cell count rather than quadratic.
+- `field[c]` equals `map::clearance(composed, c)` at that cell centre: same source set (anything not Free), same half-diagonal reduction, same border term.
+- The trigger is the composed grid, not `is_new_sweep`. A new sweep that composes to the same cells leaves the field valid, so it is not rebuilt.
+- Storage is validated before any grid is mutated, so a short or aliased buffer returns `Fault` and leaves the previous grid and field intact.
+- `map::DistanceField` is a non-owning view: `values` (one `real` per cell), `origin`, `width` and `height`, plus 1-D scratch of `2 * max(width, height) + 2` reals and `max(width, height)` indices. The storage is caller-owned; in the `Core` it is lent from `TebWorkspace`.
+
 ## 3. Global planners
 
 Source: `src/global_planner_manager.cpp`. `GlobalPlannerKind::AStar`,
@@ -93,9 +116,11 @@ replan period).
 
 ### 3a. Shared clearance boundary
 
-All three planners and TEB use `map::clearance()`. It returns the signed
-distance from a map-frame point to the nearest blocked cell (Occupied or
-Unknown) or to the grid edge, minus half a cell diagonal. A segment is clear
+All three planners and TEB use `map::clearance()` as the physical boundary; TEB
+skips the scan only where the distance field (§2d) proves the pose already
+clear. It returns the signed distance from a map-frame point to the nearest
+blocked cell (Occupied or Unknown) or to the grid edge, minus half a cell
+diagonal. A segment is clear
 when every cell visited by a Bresenham walk has `clearance >= ROBOT_RADIUS_M`.
 There is one physical boundary: the rear-axle-centred `ROBOT_RADIUS_M` circle.
 The old fixed seven-cell search disk is gone.
@@ -106,8 +131,9 @@ carries two caller-owned arrays: `clearance_robot` for the physical radius and
 the exact `map::clearance(cell_centre, radius)` value used by the uncached
 check; the map, goal and configuration cannot change during one `plan()` call.
 The caches are cleared at the start of each plan so a new composed map or an
-override is never observed through a stale entry. TEB keeps its continuous-point
-queries uncached.
+override is never observed through a stale entry. These two arrays belong to the
+global planners only; TEB reads the map manager's distance field (§2d) and keeps
+no clearance cache of its own.
 
 ```text
 function line_is_clear(from_cell, to_cell, radius, cache):
@@ -273,6 +299,11 @@ Source: `src/teb_local_planner.cpp`. [FROM: src/teb_local_planner.cpp header]
 
 Every per-call buffer (decision vector, gradient, probe, candidate and trajectory) is caller-owned through `TebWorkspace`. `solve()` constructs no containers and performs no heap allocation. A missing, too-small or aliased buffer returns `Fault`. [FROM: user approval, Q2]
 
+The obstacle term reads the clearance distance field that the map manager
+builds, passed as `const map::DistanceField&`. `solve()` never builds one, and a
+field whose geometry does not match the incoming costmap returns `Fault` rather
+than triggering a silent rebuild. [FROM: Phase A approval, Task 1]
+
 The optimizer is **projected finite-difference descent**. It is not an analytic gradient method. Each gradient component comes from a forward difference of the cost.
 
 ### 4a. Decision variables
@@ -308,7 +339,9 @@ J(x) = sum over trajectory points k = 1..N of:
          + w_steer_change * (delta_k - delta_{k-1})²
 ```
 
-- `clearance(point)` is the distance to the nearest blocked cell (Occupied or Unknown) or to the grid edge. It is conservative: it subtracts a cell half-diagonal from the center distance. Outside the grid it is negative.
+- The obstacle term tests the field first. With `half_diag` the cell half-diagonal, if `field(cell) >= ROBOT_RADIUS_M + planning_margin_m + half_diag` the pose is provably at least `ROBOT_RADIUS_M` from every blocked cell and the grid border, so the violation is exactly zero and no cell is scanned.
+- Otherwise `map::clearance(point, ROBOT_RADIUS_M)` is evaluated exactly. It is the distance to the nearest blocked cell (Occupied or Unknown) or to the grid edge, minus a cell half-diagonal; outside the grid it is negative.
+- `planning_margin_m` only biases the target the descent aims at. It never widens the radius passed to `map::clearance()` and never moves the final check.
 - `v_{-1}` is the initial speed and `delta_{-1}` is the initial steering.
 - Weights are runtime config (`TebConfig`), with no defaults.
 
@@ -362,5 +395,7 @@ function final_check(x):
             return NoPath
     return Valid with first speed x[0] and first steering x[N]
 ```
+
+This final check always runs the exact `map::clearance()` scan at `ROBOT_RADIUS_M`; the field is never used to decide `NoPath`. Because the optimizer aims `ROBOT_RADIUS_M + planning_margin_m`, a descent that stops a fraction of a millimetre short of its target still leaves the accepted plan outside the physical radius.
 
 The first speed and first steering are the commands for the current cycle. The output converter turns them into the next pose.
