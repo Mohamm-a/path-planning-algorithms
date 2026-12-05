@@ -195,10 +195,34 @@ Mean `step()` over the wall run, median of three runs on the same machine:
 
 The RRT column is slower because its node budget rose from 1000 to 4000 in the
 same change; its TEB share fell like the others. These are host numbers and say
-nothing about the ESP32-S3; they bound the algorithmic gain only. The field
-costs one pass over the grid per cycle and needs three caller-owned buffers:
+nothing about the ESP32-S3; they bound the algorithmic gain only. The RRT budget
+is back to 1000 nodes, so the RRT row above is historical. The field
+costs one pass over the grid per rebuild and needs three caller-owned buffers:
 `clearance_field` (one real per cell), plus 1-D scratch of
 `2 × max(width, height) + 2` reals and `max(width, height)` indices.
+
+#### Distance field rebuild timing
+
+The field is rebuilt only when the composed grid changes, so the cost follows
+the lidar sweep, not the 10 Hz control cycle:
+
+| Context | Cycles per rebuild | Rebuild share of cycles |
+|---|---|---|
+| Host simulation | ~1.7 | ~60% (295/493 wall, 363/460 box) |
+| Physical car, 5 s sweep | ~50 | ~2% |
+
+The simulation generates a fresh LiDAR sweep every cycle, so a rebuild lands on
+about 60% of simulated cycles on the wall and 79% on the box [FROM: Phase B
+rebuild counters, Task 1]. On the physical car the 5-second sweep delivers a new
+scan once per 5 seconds, which is one scan per 50 cycles at 10 Hz, so the same
+build is paid once per 50 cycles instead of every 1.7.
+
+The projected build cost is 0.13–0.25 s per rebuild [FROM: user-provided
+projection for the ESP32-S3; UNKNOWN: not measured on hardware]. Amortised over
+50 cycles that is **3–5 ms per cycle**, 6–10% of the 50 ms budget — well within
+it. This is also why the host `step()` timing above does not improve: the host
+is charged a rebuild every ~1.7 cycles, so the saving appears on the car, not on
+the desktop.
 
 The proposed `iterations = 20`, `horizon_steps = 6` option was added to
 `wall_sim` and tested at the approved physical values. It did **not** pass any
@@ -255,6 +279,26 @@ to the contraction mode, described below:
 All 24 runs pass. The status trace is identical between `-O0` and `-O2` in every
 case; the box traces differ between contraction modes but both runs pass, which
 is the agreed criterion (same status every cycle, final pose within one cell).
+
+### Build mode is pinned
+
+`-ffp-contract=off` is a compile option on the `core` interface target, so every
+host build and every consumer linking `robot_core::core` inherits it
+[FROM: Phase A approval, Task 5]. The matrix above therefore collapses to two
+builds (`-O0`, `-O2`), both with contraction off.
+
+Two limits are worth stating plainly:
+
+- The lidcar build compiles `src/*.cpp` itself and does not use this CMake, so
+  this pins our builds only. The ESP32 must pass `-ffp-contract=off` on its
+  side; nothing here can reach it.
+- A consumer that passes `-ffp-contract=fast` after linking still overrides it,
+  because the last flag wins.
+
+The wall scenario moves with the mode: A* 493 → 450 cycles, and D*-Lite goes
+from success at 492 cycles to out of cycles at 800 [FROM: Phase B measurement,
+Task 5]. The wall is not the acceptance test; all six acceptance runs pass in
+the pinned mode.
 
 > **Resolved — box / RRT under `-ffp-contract=off`.** With contraction off the
 > RRT tree differs, the guide rounds the block more tightly, and TEB's final

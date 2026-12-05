@@ -123,6 +123,20 @@ Status no_goal_guide(const InputSnapshot& snapshot, const teb::TebConfig& cfg,
     return Status::Valid;
 }
 
+// The TEB workspace's field buffers are the map manager's distance-field
+// storage: one allocation, two stages, and neither owns it. Core::Impl is the
+// only place that knows about the sharing [FROM: Phase A approval, Task 1].
+map::DistanceField distance_field_view(const teb::TebWorkspace& tw) {
+    return map::DistanceField{Point2D{real(0), real(0)},
+                              0,
+                              0,
+                              tw.clearance_field,
+                              tw.field_scratch,
+                              tw.field_scratch_capacity,
+                              tw.field_index,
+                              tw.field_index_capacity};
+}
+
 // One planner per GlobalPlannerKind, indexed by the enum value.
 constexpr std::size_t kPlannerKindCount = 3;
 static_assert(static_cast<std::size_t>(GlobalPlannerKind::RRT) + 1 ==
@@ -142,7 +156,8 @@ struct Core::Impl {
          global_planner::WaypointBuffer wp)
         : teb_config(teb_cfg),
           planner_config(planner_cfg),
-          map_manager(fixed_borders, slam_overlay, inflation, composed),
+          map_manager(fixed_borders, slam_overlay, inflation, composed,
+                      distance_field_view(tw)),
           workspace(ws),
           waypoints(wp),
           teb_workspace(tw) {
@@ -270,8 +285,8 @@ Output Core::step(const InputSnapshot& snapshot) {
 
     // 4. TEB local planner. It propagates any non-Valid guide status.
     const teb::LocalPlan plan = m.teb_stage.solve(
-        snapshot, od, m.guide, m.map_manager.composed(), m.teb_config,
-        m.teb_workspace);
+        snapshot, od, m.guide, m.map_manager.composed(),
+        m.map_manager.distance_field(), m.teb_config, m.teb_workspace);
 
     // 5. Output converter, then angle normalization at the boundary.
     Output out = m.converter_stage.convert(plan, snapshot);

@@ -328,16 +328,135 @@ bool compose(const GridMap& fixed, const GridMap& slam, const GridMap& inflation
     return changed;
 }
 
+// Squared Euclidean distance transform of one line: Felzenszwalb and
+// Huttenlocher, "Distance Transforms of Sampled Functions" (2012)
+// [FROM: Phase A approval, A1]. `f` holds squared distances in cell units (0 at
+// a source); `d` receives the same, spaced by `d_stride` reals. `z` and `v` are
+// caller scratch: z needs n + 1 entries, v needs n. No square root is taken
+// here, and every term stays finite, so no NaN can enter through the sentinel.
+void distance_transform_1d(const real* f, real* d, std::size_t n,
+                           std::size_t d_stride, real* z, std::size_t* v) {
+    std::size_t k = 0;
+    v[0] = 0;
+    z[0] = -kInf;
+    z[1] = kInf;
+    for (std::size_t q = 1; q < n; ++q) {
+        const real qr = static_cast<real>(q);
+        real s = (f[q] + qr * qr) -
+                 (f[v[k]] + static_cast<real>(v[k]) * static_cast<real>(v[k]));
+        s /= real(2) * (qr - static_cast<real>(v[k]));
+        while (s <= z[k]) {
+            --k;
+            s = (f[q] + qr * qr) -
+                (f[v[k]] + static_cast<real>(v[k]) * static_cast<real>(v[k]));
+            s /= real(2) * (qr - static_cast<real>(v[k]));
+        }
+        ++k;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = kInf;
+    }
+    k = 0;
+    for (std::size_t q = 0; q < n; ++q) {
+        const real qr = static_cast<real>(q);
+        while (z[k + 1] < qr) {
+            ++k;
+        }
+        const real diff = qr - static_cast<real>(v[k]);
+        d[q * d_stride] = diff * diff + f[v[k]];
+    }
+}
+
+// Builds the cell-centre clearance field for the composed grid. Entry i is
+//   min(grid-border distance, sqrt(nearest blocked cell centre) - half diagonal)
+// which is exactly map::clearance() evaluated at that cell centre: the same
+// source set (anything that is not Free), the same half-diagonal reduction and
+// the same border term [FROM: Phase A approval, A2].
+bool build_clearance_field(const GridMap& g, real* field, real* scratch,
+                           std::size_t* index) {
+    const std::size_t w = g.width;
+    const std::size_t h = g.height;
+    const real res = kCellResolution_m;
+    if (!(res > real(0)) || w == 0 || h == 0) {
+        return false;
+    }
+    const std::size_t n = w > h ? w : h;
+    real* const f = scratch;      // n reals: the line being transformed
+    real* const z = scratch + n;  // n + 1 reals: lower-envelope boundaries
+    // A finite sentinel larger than any real squared distance in the grid, so
+    // the transform never subtracts one infinity from another.
+    const real far_sq = static_cast<real>(w) * static_cast<real>(w) +
+                        static_cast<real>(h) * static_cast<real>(h);
+
+    for (std::size_t i = 0; i < w * h; ++i) {
+        field[i] = g.cells[i] == CellState::Free ? far_sq : real(0);
+    }
+
+    // Columns, written back with a stride of one row.
+    for (std::size_t x = 0; x < w; ++x) {
+        for (std::size_t y = 0; y < h; ++y) {
+            f[y] = field[y * w + x];
+        }
+        distance_transform_1d(f, field + x, h, w, z, index);
+    }
+    // Rows, over the column-transformed values.
+    for (std::size_t y = 0; y < h; ++y) {
+        real* const row = field + y * w;
+        std::copy(row, row + w, f);
+        distance_transform_1d(f, row, w, 1, z, index);
+    }
+
+    // Cells converted to metres, folded with the grid-border term.
+    const real half_diag = real(0.5) * res * std::sqrt(real(2));
+    const real x_max = static_cast<real>(w) * res;
+    const real y_max = static_cast<real>(h) * res;
+    for (std::size_t y = 0; y < h; ++y) {
+        const real cy = (static_cast<real>(y) + real(0.5)) * res;
+        for (std::size_t x = 0; x < w; ++x) {
+            const real cx = (static_cast<real>(x) + real(0.5)) * res;
+            const real blocked = std::sqrt(field[y * w + x]) * res - half_diag;
+            const real border = std::min({cx, x_max - cx, cy, y_max - cy});
+            field[y * w + x] = std::min(blocked, border);
+        }
+    }
+    return true;
+}
+
+// The field needs one real per cell plus the two 1-D transform scratch arrays.
+// A grid with zero cells needs no storage. A wrapped extent is rejected rather
+// than allowed to overflow the capacity arithmetic.
+bool field_storage_ok(const DistanceField& f, std::size_t count,
+                      std::size_t max_extent) {
+    if (count == 0) {
+        return true;
+    }
+    if (f.values == nullptr) {
+        return false;
+    }
+    if (max_extent > (std::numeric_limits<std::size_t>::max() - 2) / 2) {
+        return false;
+    }
+    if (f.scratch == nullptr || f.scratch_capacity < 2 * max_extent + 2) {
+        return false;
+    }
+    if (f.index == nullptr || f.index_capacity < max_extent) {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 GridMapManager::GridMapManager(GridMap fixed_borders, MutableGridMap slam_overlay,
-                               MutableGridMap inflation, MutableGridMap composed)
+                               MutableGridMap inflation, MutableGridMap composed,
+                               DistanceField distance_field)
     : fixed_layer_(LayerKind::FixedBorders, fixed_borders),
       slam_layer_(LayerKind::SlamOverlay, as_const(slam_overlay)),
       inflation_layer_(LayerKind::Inflation, as_const(inflation)),
       slam_(slam_overlay),
       inflation_(inflation),
-      composed_(composed) {}
+      composed_(composed),
+      field_(distance_field) {}
 
 const IMapLayer* GridMapManager::layer(LayerKind kind) const {
     switch (kind) {
@@ -392,6 +511,14 @@ Status GridMapManager::update(const Pose2D& pose, const LidarView& lidar) {
             }
         }
     }
+    // The field storage is validated before any grid changes, so a failed
+    // update leaves the previous field and grids intact.
+    const std::size_t max_extent =
+        fixed.width > fixed.height ? fixed.width : fixed.height;
+    if (!field_storage_ok(field_, count, max_extent)) {
+        return Status::Fault;
+    }
+
     // The first successful update always bumps: no plan can yet reflect the
     // composed grid. After that, bump only when the composed content changed,
     // since the global planner reads only the composed grid.
@@ -412,6 +539,17 @@ Status GridMapManager::update(const Pose2D& pose, const LidarView& lidar) {
     const bool composed_changed =
         compose(fixed, as_const(slam_), as_const(inflation_), composed_);
     if (first_success || composed_changed) {
+        // The field depends only on the composed cells, so an update that
+        // changed no cell cannot invalidate it [FROM: Phase A approval,
+        // Task 1]. This cannot fail here: the resolution and the extents were
+        // validated above.
+        if (!build_clearance_field(composed, field_.values, field_.scratch,
+                                   field_.index)) {
+            return Status::Fault;
+        }
+        field_.origin = composed.origin;
+        field_.width = composed.width;
+        field_.height = composed.height;
         ++map_generation_;
     }
     return Status::Valid;

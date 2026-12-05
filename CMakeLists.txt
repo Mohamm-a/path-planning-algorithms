@@ -18,6 +18,16 @@ target_include_directories(core INTERFACE
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(core INTERFACE cxx_std_17)
 
+# Floating-point contraction is pinned off. GCC contracts by default on Xtensa
+# and may fuse across statements, Apple clang contracts within one expression,
+# so only "off" is one rule set that every compiler and platform agrees on
+# [FROM: hardware feedback, section 9]. The option is INTERFACE so consumers
+# inherit it; a consumer that passes -ffp-contract=fast later still overrides it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND ROBOT_CORE_WARNINGS -ffp-contract=off)
+    target_compile_options(core INTERFACE -ffp-contract=off)
+endif()
+
 # DEPRECATED verification-only double build. Float is the supported production
 # and ESP-32 configuration. Do not mix this with the float build: `real` changes
 # every struct layout, so all translation units in a target must agree.

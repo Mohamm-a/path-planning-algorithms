@@ -39,11 +39,12 @@ struct PoseView {
 // A smaller capacity, a null pointer, or two arrays that share storage returns
 // Status::Fault. No allocation occurs inside solve() [FROM: user approval, Q2].
 //
-// clearance_field, field_scratch and field_index back the per-solve clearance
-// distance field [FROM: Phase A approval, A1-A3]. field_scratch must hold the
-// contiguous copy and the lower-envelope boundaries of the two 1-D passes:
-// 2 * max(width, height) + 2 reals. field_index holds one 1-D lower-envelope
-// location array, so max(width, height) entries.
+// clearance_field, field_scratch and field_index are the storage for the map
+// manager's clearance distance field: the facade hands these pointers to
+// GridMapManager, which rebuilds the field when the composed grid changes, and
+// TEB reads it through solve()'s DistanceField argument. field_scratch must
+// hold 2 * max(width, height) + 2 reals and field_index max(width, height)
+// entries [FROM: Phase A approval, Task 1].
 struct TebWorkspace {
     std::size_t decision_capacity;  // reals available in each decision array
     real* x;                        // current decision vector
@@ -53,9 +54,9 @@ struct TebWorkspace {
     std::size_t trajectory_capacity;  // poses available in trajectory
     Pose2D* trajectory;               // rollout of the accepted decision vector
 
-    // Clearance distance field. One real per grid cell, rebuilt by every
-    // solve() from the costmap it is given; it is scratch, not cached state
-    // [FROM: Phase A approval, A1].
+    // Storage lent to the map manager for the clearance distance field. TEB
+    // never writes it: it reads the field passed to solve() [FROM: Phase A
+    // approval, Task 1].
     std::size_t field_capacity;  // cells available in clearance_field
     real* clearance_field;       // cell clearance at every cell centre, m
     std::size_t field_scratch_capacity;  // reals available in field_scratch
@@ -108,10 +109,17 @@ public:
     // with odometry.forward_speed and snapshot.steering_angle as initial state.
     // Returns Status::NoPath when the guide or costmap leaves no collision-free
     // trajectory, and propagates any non-Valid input status.
+    //
+    // `field` is the clearance distance field for exactly this costmap, built
+    // by GridMapManager when the composed grid last changed. A field whose
+    // geometry does not match the costmap is a Fault: planning against a stale
+    // field would silently use clearance values for a different map
+    // [FROM: Phase A approval, Task 1].
     virtual LocalPlan solve(const InputSnapshot& snapshot,
                             const odometry::OdometryEstimate& odometry,
                             const global_planner::GlobalGuide& guide,
                             map::GridMap costmap,
+                            const map::DistanceField& field,
                             const TebConfig& config,
                             TebWorkspace& workspace) const = 0;
 };
@@ -125,6 +133,7 @@ public:
                     const odometry::OdometryEstimate& odometry,
                     const global_planner::GlobalGuide& guide,
                     map::GridMap costmap,
+                    const map::DistanceField& field,
                     const TebConfig& config,
                     TebWorkspace& workspace) const override;
 };

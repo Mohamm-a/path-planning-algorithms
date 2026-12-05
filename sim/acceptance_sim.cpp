@@ -14,7 +14,10 @@
 // The obstacles live in the fixed-borders layer, so every planner knows the
 // map from cycle 0 and the run tests planning and tracking, not exploration.
 //
-// Usage: acceptance_sim [corridor|box] [astar|dstar|rrt]
+// Usage: acceptance_sim [corridor|box] [astar|dstar|rrt] [sweep | dx dy]
+//   sweep   runs the nominal start pose plus the four +-1 mm corners and
+//           requires every run to pass (start-pose robustness)
+//   dx dy   runs one perturbed start pose, in m
 //
 // Pass criteria:
 //   1. every cycle returns Status::Valid;
@@ -67,12 +70,33 @@ constexpr real kDefaultWObstacle = 10.0F;
 // see the note in wall_sim.cpp; 0.02 left the box/rrt run 20.6 mm inside its
 // target, and 0.05 broke the wall A* run.
 constexpr real kTebPlanningMargin_m = 0.03F;
-constexpr std::size_t kRrtMaxNodes = 4000;
+constexpr std::size_t kRrtMaxNodes = 1000;
 constexpr real kRrtStepSize_m = 0.30F;
 constexpr real kRrtGoalTolerance_m = 0.20F;
 constexpr real kRrtGoalBias = 0.05F;
 constexpr std::uint32_t kRrtSeed = 1;
 constexpr std::size_t kWaypointCapacity = 1024;
+
+// Start-pose perturbations for the robustness sweep: the nominal pose plus the
+// four corners at +-1 mm. The shift is far below one map cell, so it changes no
+// scenario geometry, but it does change every beam cast and therefore the map
+// the robot builds [FROM: hardware feedback, Task 4].
+constexpr real kPerturbation_m = 0.001F;
+
+struct StartOffset {
+    real dx;
+    real dy;
+};
+
+const StartOffset kPerturbationOffsets[] = {
+    {real(0), real(0)},
+    {kPerturbation_m, kPerturbation_m},
+    {kPerturbation_m, -kPerturbation_m},
+    {-kPerturbation_m, kPerturbation_m},
+    {-kPerturbation_m, -kPerturbation_m},
+};
+constexpr std::size_t kPerturbationCount =
+    sizeof(kPerturbationOffsets) / sizeof(kPerturbationOffsets[0]);
 
 // Axis-aligned obstacle, map frame, metres.
 struct Box {
@@ -444,7 +468,8 @@ struct StepTimer {
     }
 };
 
-int run(const Scenario& sc, GlobalPlannerKind planner, const char* planner_name) {
+int run(const Scenario& sc, GlobalPlannerKind planner,
+        const char* planner_name, real start_dx, real start_dy) {
     World world(sc);
     Core core = world.make_core(sc);
     if (core.initialize() != Status::Valid) {
@@ -455,7 +480,7 @@ int run(const Scenario& sc, GlobalPlannerKind planner, const char* planner_name)
 
     std::uint32_t trace = 2166136261U;
     real min_clearance = std::numeric_limits<real>::infinity();
-    Pose2D pose{sc.start.x, sc.start.y, sc.start_theta};
+    Pose2D pose{sc.start.x + start_dx, sc.start.y + start_dy, sc.start_theta};
     Sensors last{real(0), real(0), real(0)};  // robot starts at rest
     StepTimer timer;
 
@@ -489,8 +514,18 @@ int run(const Scenario& sc, GlobalPlannerKind planner, const char* planner_name)
             // Status-only hash: the agreed cross-build criterion is the same
             // status every cycle plus a final pose within one cell
             // [FROM: Phase A approval, B7].
-            std::printf("TRACE scenario=%s planner=%s hash=%08X\n", sc.name,
-                        planner_name, static_cast<unsigned>(trace));
+            // The nominal run keeps the exact 6403305 line, so a cross-build
+            // comparison stays a plain text diff. A perturbed run names its
+            // offset so two offsets can never be confused for each other.
+            if (start_dx == real(0) && start_dy == real(0)) {
+                std::printf("TRACE scenario=%s planner=%s hash=%08X\n", sc.name,
+                            planner_name, static_cast<unsigned>(trace));
+            } else {
+                std::printf(
+                    "TRACE scenario=%s planner=%s offset=%+.4f,%+.4f hash=%08X\n",
+                    sc.name, planner_name, static_cast<double>(start_dx),
+                    static_cast<double>(start_dy), static_cast<unsigned>(trace));
+            }
             return 0;
         }
 
@@ -575,5 +610,22 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    return run(*sc, planner, planner_name);
+    if (argc > 3 && std::strcmp(argv[3], "sweep") == 0) {
+        std::size_t passed = 0;
+        for (std::size_t i = 0; i < kPerturbationCount; ++i) {
+            const StartOffset& o = kPerturbationOffsets[i];
+            if (run(*sc, planner, planner_name, o.dx, o.dy) == 0) {
+                ++passed;
+            }
+        }
+        std::printf("SWEEP scenario=%s planner=%s passed=%zu/%zu\n", sc->name,
+                    planner_name, passed, kPerturbationCount);
+        return passed == kPerturbationCount ? 0 : 1;
+    }
+
+    const real dx =
+        argc > 3 ? static_cast<real>(std::atof(argv[3])) : real(0);
+    const real dy =
+        argc > 4 ? static_cast<real>(std::atof(argv[4])) : real(0);
+    return run(*sc, planner, planner_name, dx, dy);
 }

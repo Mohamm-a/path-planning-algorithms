@@ -12,9 +12,11 @@
 // change and steering change. Optimization is fixed-iteration projected
 // finite-difference descent. A step is accepted only when it lowers the cost.
 //
-// Performance: the obstacle term uses a per-solve Euclidean clearance distance
-// field built from the costmap, and the exact map::clearance() scan runs only
-// where the field cannot prove the pose is already outside the robot radius.
+// Performance: the obstacle term uses the Euclidean clearance distance field
+// that the map manager builds when the composed grid changes, so this stage
+// never scans the whole grid, and the exact map::clearance() scan runs only
+// where the field cannot prove the pose is already clear [FROM: Phase A
+// approval, Task 1].
 // The guide term works in squared distances, so no square root is taken there.
 // [FROM: Phase A approval, A1-A7]
 //
@@ -93,102 +95,6 @@ bool grid_is_usable(const map::GridMap& g) {
         return false;
     }
     return is_finite(g.origin.x) && is_finite(g.origin.y);
-}
-
-// --- Clearance distance field ---------------------------------------------
-
-// Squared Euclidean distance transform of one line: Felzenszwalb and
-// Huttenlocher, "Distance Transforms of Sampled Functions" (2012)
-// [FROM: Phase A approval, A1]. `f` holds squared distances in cell units (0 at
-// a source); `d` receives the same, spaced by `d_stride` reals. `z` and `v` are
-// caller scratch: z needs n + 1 entries, v needs n. No square root is taken
-// here, and every term stays finite, so no NaN can enter through the sentinel.
-void distance_transform_1d(const real* f, real* d, std::size_t n,
-                           std::size_t d_stride, real* z, std::size_t* v) {
-    std::size_t k = 0;
-    v[0] = 0;
-    z[0] = -kInf;
-    z[1] = kInf;
-    for (std::size_t q = 1; q < n; ++q) {
-        const real qr = static_cast<real>(q);
-        real s = (f[q] + qr * qr) -
-                 (f[v[k]] + static_cast<real>(v[k]) * static_cast<real>(v[k]));
-        s /= real(2) * (qr - static_cast<real>(v[k]));
-        while (s <= z[k]) {
-            --k;
-            s = (f[q] + qr * qr) -
-                (f[v[k]] + static_cast<real>(v[k]) * static_cast<real>(v[k]));
-            s /= real(2) * (qr - static_cast<real>(v[k]));
-        }
-        ++k;
-        v[k] = q;
-        z[k] = s;
-        z[k + 1] = kInf;
-    }
-    k = 0;
-    for (std::size_t q = 0; q < n; ++q) {
-        const real qr = static_cast<real>(q);
-        while (z[k + 1] < qr) {
-            ++k;
-        }
-        const real diff = qr - static_cast<real>(v[k]);
-        d[q * d_stride] = diff * diff + f[v[k]];
-    }
-}
-
-// Builds the cell-centre clearance field for one solve. Entry i is
-//   min(grid-border distance, sqrt(nearest blocked cell centre) - half diagonal)
-// which is exactly map::clearance() evaluated at that cell centre: the same
-// source set (anything that is not Free), the same half-diagonal reduction and
-// the same border term [FROM: Phase A approval, A2].
-bool build_clearance_field(const map::GridMap& g, real* field, real* scratch,
-                           std::size_t* index) {
-    const std::size_t w = g.width;
-    const std::size_t h = g.height;
-    const real res = map::kCellResolution_m;
-    if (!(res > real(0)) || w == 0 || h == 0) {
-        return false;
-    }
-    const std::size_t n = w > h ? w : h;
-    real* const f = scratch;      // n reals: the line being transformed
-    real* const z = scratch + n;  // n + 1 reals: lower-envelope boundaries
-    // A finite sentinel larger than any real squared distance in the grid, so
-    // the transform never subtracts one infinity from another.
-    const real far_sq = static_cast<real>(w) * static_cast<real>(w) +
-                        static_cast<real>(h) * static_cast<real>(h);
-
-    for (std::size_t i = 0; i < w * h; ++i) {
-        field[i] = g.cells[i] == map::CellState::Free ? far_sq : real(0);
-    }
-
-    // Columns, written back with a stride of one row.
-    for (std::size_t x = 0; x < w; ++x) {
-        for (std::size_t y = 0; y < h; ++y) {
-            f[y] = field[y * w + x];
-        }
-        distance_transform_1d(f, field + x, h, w, z, index);
-    }
-    // Rows, over the column-transformed values.
-    for (std::size_t y = 0; y < h; ++y) {
-        real* const row = field + y * w;
-        std::copy(row, row + w, f);
-        distance_transform_1d(f, row, w, 1, z, index);
-    }
-
-    // Cells converted to metres, folded with the grid-border term.
-    const real half_diag = real(0.5) * res * std::sqrt(real(2));
-    const real x_max = static_cast<real>(w) * res;
-    const real y_max = static_cast<real>(h) * res;
-    for (std::size_t y = 0; y < h; ++y) {
-        const real cy = (static_cast<real>(y) + real(0.5)) * res;
-        for (std::size_t x = 0; x < w; ++x) {
-            const real cx = (static_cast<real>(x) + real(0.5)) * res;
-            const real blocked = std::sqrt(field[y * w + x]) * res - half_diag;
-            const real border = std::min({cx, x_max - cx, cy, y_max - cy});
-            field[y * w + x] = std::min(blocked, border);
-        }
-    }
-    return true;
 }
 
 // Squared distance from p to the segment a->b. The guide cost is squared, so
@@ -411,6 +317,7 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
                                  const odometry::OdometryEstimate& odometry,
                                  const global_planner::GlobalGuide& guide,
                                  map::GridMap costmap,
+                                 const map::DistanceField& field,
                                  const TebConfig& config,
                                  TebWorkspace& workspace) const {
     // Placeholders and configuration. Invalid input is a Fault, never a fallback.
@@ -474,23 +381,14 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
         return invalid_plan(Status::Fault);
     }
 
-    // Clearance distance field for this solve [FROM: Phase A approval,
-    // A1-A3]. It is rebuilt from the costmap every call, so there is no
-    // cross-cycle state and nothing to invalidate.
-    const std::size_t cell_count = costmap.width * costmap.height;
-    const std::size_t max_extent =
-        costmap.width > costmap.height ? costmap.width : costmap.height;
-    if (workspace.field_capacity < cell_count ||
-        workspace.clearance_field == nullptr ||
-        workspace.field_scratch_capacity < 2 * max_extent + 2 ||
-        workspace.field_scratch == nullptr ||
-        workspace.field_index_capacity < max_extent ||
-        workspace.field_index == nullptr) {
-        return invalid_plan(Status::Fault);
-    }
-    if (!build_clearance_field(costmap, workspace.clearance_field,
-                               workspace.field_scratch,
-                               workspace.field_index)) {
+    // The field is built by the map manager when the composed grid changes, so
+    // this stage only checks that it describes the costmap it was given. A
+    // mismatch is a Fault, never a silent rebuild [FROM: Phase A approval,
+    // Task 1].
+    if (field.values == nullptr || field.width != costmap.width ||
+        field.height != costmap.height ||
+        field.origin.x != costmap.origin.x ||
+        field.origin.y != costmap.origin.y) {
         return invalid_plan(Status::Fault);
     }
 
@@ -502,7 +400,7 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
                      guide.waypoints,
                      costmap,
                      effective,
-                     workspace.clearance_field,
+                     field.values,
                      static_cast<real>(ROBOT_RADIUS_M) +
                          effective.planning_margin_m + half_diag};
 

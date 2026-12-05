@@ -101,17 +101,30 @@ mean_ms=<m> max_ms=<x>` line to **stderr** once the run ends. It is host
 wall-clock around `core.step()` only, for comparing TEB cost between builds;
 stdout stays parseable. The core never reads a clock.
 
-## Results with the approved values (`-O2`)
+## Results with the approved values (`-O2`, pinned `-ffp-contract=off`)
 
 Command: `wall_sim 0.3 0.3 10 <planner>` (0.3 m/s target, TEB weights 0.3 and
-10, 800-cycle limit). These are the reproducible outcomes; no physical value was
+10, 800-cycle limit). These are the shipped-mode outcomes; no physical value was
 weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=450 final 8.079141617 7.827161789 1.218045950` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT SUCCESS cycles=492 final 8.191561699 8.037866592 2.115822077` | Reaches the 0.2 m goal tolerance |
-| `rrt` | `RESULT SUCCESS cycles=414 final 7.946414948 7.834885597 1.190207720` | Reaches the 0.2 m goal tolerance |
+| `astar` | `RESULT SUCCESS cycles=450 final 7.986184597 7.828714371 1.400843382` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT FAIL max cycles (800) reached without goal, final 7.021774292 6.876531124 -1.067332029` | Stops 0.14 m short of the goal |
+| `rrt` | `RESULT SUCCESS cycles=415 final 7.937547684 7.822445869 1.173334837` | Reaches the 0.2 m goal tolerance |
+
+**The wall D*-Lite failure in the pinned mode is expected, not a regression to
+fix.** With contraction on, the same command reaches the goal at 492 cycles;
+with `-ffp-contract=off` it exhausts the 800-cycle cap [FROM: Phase B
+measurement, Task 5]. The outcome is identical at `-O0` and `-O2` within a mode,
+so this is a rounding sensitivity, not an optimisation artifact: contraction
+changes the last bits of the cost sums and the ties between equal-cost grid
+neighbours, and near the wall-end corner that is enough to change whether the
+guide is trackable.
+
+That is precisely why `acceptance_sim`, not the wall, is the certification test.
+Its scenarios keep every boolean decision 0.1 m away from its threshold, so it
+passes 3/3 in **both** contraction modes (see the cross-build table below).
 
 The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
@@ -136,7 +149,7 @@ kept as a baseline but is **not** an acceptance test: it flips on sub-ULP
 differences between builds, so it cannot certify an ESP32 build.
 
 ```text
-acceptance_sim [corridor|box] [astar|dstar|rrt]
+acceptance_sim [corridor|box] [astar|dstar|rrt] [sweep | dx dy]
 ```
 
 | Scenario | Geometry | Why it is robust |
@@ -174,11 +187,16 @@ Measured 2026-12-01 on host x86-64:
 | contraction on | pass (3/3) | pass (3/3) |
 | contraction off | pass (3/3) | pass (3/3) |
 
-All 24 runs (2 scenarios × 3 planners × 4 builds) pass. `TebConfig::
-planning_margin_m` is set to 0.03 m by both harnesses: the optimizer aims that
-far outside `ROBOT_RADIUS_M` so a descent that stops a fraction of a
-millimetre short still leaves the accepted plan outside the physical radius.
-The hard safety gate is unchanged and uses `ROBOT_RADIUS_M` exactly.
+`-ffp-contract=off` is pinned in `CMakeLists.txt`, so there is one mode to
+certify, at two optimisation levels. `TebConfig::planning_margin_m` is 0.03 m in
+both harnesses: the optimizer aims that far outside `ROBOT_RADIUS_M` so a
+descent that stops a fraction of a millimetre short still leaves the accepted
+plan outside the physical radius. The hard safety gate is unchanged.
+
+`sweep` runs the nominal start pose plus the four ±1 mm corners and requires
+every run to pass. In the pinned build `box/dstar` passes 5/5, `box/astar` 4/5
+and `box/rrt` 3/5; every failure is `reason=max_cycles`, not a clearance
+violation [FROM: Phase B measurement, Task 4]. Those two failures are open.
 
 ## TEB option diagnostic
 

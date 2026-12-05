@@ -74,9 +74,10 @@ constexpr real kDefaultWObstacle = 10.0F;  // [ASSUMED: prior make_teb_config va
 constexpr real kClearanceMargin = 0.05F;  // m beyond robot radius [FROM: user answer]
 // RRT runtime values approved for the wall harness [FROM: user approval,
 // Part 2 Phase A]. They are tunables, not physical placeholders.
-// 4000 rather than 1000: the wall run exhausted the 1000-node budget before
-// threading the wall-end corner [FROM: Phase A approval, C4].
-constexpr std::size_t kRrtMaxNodes = 4000;
+// 1000 nodes: nearest-neighbour search is O(n^2), so 4000 cost the wall run's
+// worst step 17.6 ms; back at 1000 the wall still completes [FROM: Phase B
+// measurement, Task 2].
+constexpr std::size_t kRrtMaxNodes = 1000;
 constexpr real kRrtStepSize_m = 0.30F;
 constexpr real kRrtGoalTolerance_m = 0.20F;
 constexpr real kRrtGoalBias = 0.05F;

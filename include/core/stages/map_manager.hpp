@@ -105,6 +105,24 @@ inline GridMap as_const(const MutableGridMap& grid) {
     return GridMap{grid.origin, grid.width, grid.height, grid.cells};
 }
 
+// Non-owning storage and view of the clearance distance field over the
+// composed grid. Entry i is the value map::clearance() would return at cell i's
+// centre, so a planner can read it instead of rescanning cells.
+//
+// GridMapManager::update() rebuilds it only when the composed grid content
+// changed: a sweep that marks no new cell cannot change any clearance value, so
+// rebuilding per cycle is wasted work [FROM: Phase A approval, Task 1].
+struct DistanceField {
+    Point2D origin;       // m; composed-grid origin at the last build
+    std::size_t width;    // cells; 0 until the first successful build
+    std::size_t height;   // cells
+    real* values;         // width * height; clearance at each cell centre, m
+    real* scratch;        // 2 * max(width, height) + 2 reals
+    std::size_t scratch_capacity;
+    std::size_t* index;   // max(width, height) entries
+    std::size_t index_capacity;
+};
+
 // Replaceable map layer kinds [FROM: AGENTS.md section 2].
 enum class LayerKind {
     FixedBorders,
@@ -158,7 +176,9 @@ public:
 //      and SLAM overlay. Inflation cells are Occupied; all others Unknown.
 //   4. Composes the layers into the output grid: Occupied if any layer is
 //      Occupied, else Free if any layer is Free, else Unknown.
-//   5. Bumps map_generation() on the first successful update, and afterwards
+//   5. Rebuilds the clearance distance field when this update changed a
+//      composed cell, so consumers never rebuild it per cycle.
+//   6. Bumps map_generation() on the first successful update, and afterwards
 //      only when a composed cell changed value.
 //
 // All four grids must share the same origin, width and height. A mismatch
@@ -169,12 +189,17 @@ public:
     GridMapManager(GridMap fixed_borders,
                    MutableGridMap slam_overlay,
                    MutableGridMap inflation,
-                   MutableGridMap composed);
+                   MutableGridMap composed,
+                   DistanceField distance_field);
 
     const IMapLayer* layer(LayerKind kind) const override;
 
     // Output of the most recent successful update().
     GridMap composed() const { return as_const(composed_); }
+
+    // Field built by the most recent update() that changed the composed
+    // grid. width == 0 means no field has been built yet.
+    const DistanceField& distance_field() const { return field_; }
 
     // Increments by one on the first successful update(), and afterwards only
     // when the composed grid content changes. Starts at 0, which means no
@@ -194,6 +219,7 @@ private:
     MutableGridMap slam_;
     MutableGridMap inflation_;
     MutableGridMap composed_;
+    DistanceField field_;
     std::uint64_t map_generation_ = 0;
 };
 
