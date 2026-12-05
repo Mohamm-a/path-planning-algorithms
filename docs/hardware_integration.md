@@ -179,11 +179,11 @@ Neither is a measured speedup, and neither alone proves the budget.
 ### Measured TEB cost, host x86-64
 
 The obstacle term was the bottleneck: 12 cost evaluations per iteration, each
-scanning roughly 200 cells per pose. TEB now builds an exact Euclidean
-clearance distance field once per `solve()` (Felzenszwalb–Huttenlocher) and
-calls `map::clearance()` only where the field cannot prove the pose is already
-clear of the robot radius. The guide term works in squared distances and skips
-segments by bounding box.
+scanning roughly 200 cells per pose. The map manager now owns an exact Euclidean
+clearance distance field (Felzenszwalb–Huttenlocher) and rebuilds it when the
+composed grid changes; TEB reads it and calls `map::clearance()` only where the
+field cannot prove the pose is already clear of the robot radius. The guide term
+works in squared distances and skips segments by bounding box.
 
 Mean `step()` over the wall run, median of three runs on the same machine:
 
@@ -202,6 +202,12 @@ costs one pass over the grid per rebuild and needs three caller-owned buffers:
 `2 × max(width, height) + 2` reals and `max(width, height)` indices.
 
 #### Distance field rebuild timing
+
+`map::DistanceField` is owned by `GridMapManager`. It is a non-owning view of the
+map manager's field storage, rebuilt inside `GridMapManager::update()`, and
+passed to `TebLocalPlanner::solve()` by `const` reference; TEB never builds one
+and returns `Fault` rather than rebuilding if the geometry does not match
+[FROM: Phase A approval, Task 1].
 
 The field is rebuilt only when the composed grid changes, so the cost follows
 the lidar sweep, not the 10 Hz control cycle:

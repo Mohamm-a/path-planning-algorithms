@@ -110,7 +110,7 @@ weakened to obtain them.
 | Planner | Result | Outcome |
 | --- | --- | --- |
 | `astar` | `RESULT SUCCESS cycles=450 final 7.986184597 7.828714371 1.400843382` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT FAIL max cycles (800) reached without goal, final 7.021774292 6.876531124 -1.067332029` | Stops 0.14 m short of the goal |
+| `dstar` | `RESULT FAIL max cycles (800) reached without goal, final 7.021774292 6.876531124 -1.067332029` | Stops 1.49 m short of the goal at (8.0, 8.0) |
 | `rrt` | `RESULT SUCCESS cycles=415 final 7.937547684 7.822445869 1.173334837` | Reaches the 0.2 m goal tolerance |
 
 **The wall D*-Lite failure in the pinned mode is expected, not a regression to

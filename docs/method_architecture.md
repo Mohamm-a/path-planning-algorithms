@@ -21,9 +21,9 @@ The core is a drop-in C++ library for an Ackermann-constrained autonomous robot.
 | # | Stage | Source | Runs | Role |
 |---|---|---|---|---|
 | 1 | Odometry | `src/odometry.cpp` | Every cycle | Predicts the next pose from encoder speed and gyro yaw rate. |
-| 2 | Map manager | `src/map_manager.cpp` | On a new sweep | Updates the SLAM overlay from LiDAR, rebuilds inflation, composes the costmap. A repeated sweep reuses the existing map. |
+| 2 | Map manager | `src/map_manager.cpp` | On a new sweep | Updates the SLAM overlay from LiDAR, rebuilds inflation, composes the costmap, and rebuilds the clearance `DistanceField` when that composed grid changes. A repeated sweep reuses the existing map and field. |
 | 3 | Global planner manager | `src/global_planner_manager.cpp` | On demand | Produces a topological guide (waypoints) when the goal, map generation, or replan period changes. |
-| 4 | TEB local planner | `src/teb_local_planner.cpp` | Every cycle | Optimizes speed and steering over a horizon under Ackermann limits. |
+| 4 | TEB local planner | `src/teb_local_planner.cpp` | Every cycle | Optimizes speed and steering over a horizon under Ackermann limits, reading the pre-computed `DistanceField` from the map manager instead of building one. |
 | 5 | Output converter | `src/output_converter.cpp` | Every cycle | Builds the `Output` from the local plan. |
 
 Each stage returns a `Status`. A stage that is not `Valid` stops the cycle. The output is then reported with a `NaN` pose and the stage's status. No stage result is replaced by a fallback.
@@ -32,6 +32,32 @@ Each stage returns a `Status`. A stage that is not `Valid` stops the cycle. The 
 Step 0, before odometry, checks sensor freshness (see `method_data_flow.md`). The facade also checks that `teb_config.step_dt` equals `snapshot.dt`. A mismatch returns `Fault`.
 
 A repeated LiDAR sweep (`is_new_sweep == false`) is not age-checked, because it is the same measurement and not new data. Its beams are not re-marked: the map stage is skipped and the composed grid is reused. If no sweep has ever been mapped, `step()` returns `Fault` rather than planning on caller-initialized cells. [FROM: user approval, Q3]
+
+## Distance field ownership
+
+The clearance distance field belongs to the map manager, not the local planner.
+[FROM: Phase A approval, Task 1]
+
+| Property | Behaviour |
+|---|---|
+| Type | `map::DistanceField`, a non-owning view of the map manager's field storage: one `real` per cell plus the grid origin, width and height |
+| Owner | `GridMapManager`; the storage itself is caller-owned and lent to the `Core` |
+| Rebuild trigger | `first_success` or `composed_changed` inside `GridMapManager::update()`, **not** `is_new_sweep` |
+| Transform | Felzenszwalb–Huttenlocher, one pass over the composed grid |
+| Validation | Storage is checked before any mutation, so a short or aliased buffer returns `Fault` and leaves the field untouched |
+| Consumer | `TebLocalPlanner::solve()` takes `const map::DistanceField&` and never builds one |
+| Mismatch | A field whose geometry does not match the costmap returns `Fault`; the planner does not silently rebuild |
+
+A new sweep that composes to the same grid does not pay for a rebuild, which is
+why the trigger is the composed grid and not the sweep flag. The field at a
+cell centre bounds the pose clearance from below by half a diagonal, so
+`map::clearance()` is still called where the field cannot prove the pose clear.
+The final safety gate stays exact at `ROBOT_RADIUS_M`.
+
+On the car the field is rebuilt once per LiDAR sweep, not once per 100 ms
+cycle. The host simulation delivers a fresh sweep every cycle, so it rebuilds on
+59.8% of wall cycles (295/493) and 78.9% of box cycles (363/460)
+[FROM: Phase B measurement, Task 1].
 
 ## Configured physical values
 

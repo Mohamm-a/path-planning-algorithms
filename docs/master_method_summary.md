@@ -44,9 +44,9 @@ The pipeline order is fixed:
 |---|---|---|
 | 0. Freshness check | Every cycle | Rejects future, non-finite, or stale sensor samples before any planning. The LiDAR age is checked only when `is_new_sweep` is true. |
 | 1. Odometry | Every cycle | Converts encoder speed and gyro yaw rate into a predicted motion and forward speed. |
-| 2. Map manager | On a new sweep | Marks the SLAM overlay, rebuilds the inflation layer, and composes the costmap. A repeated sweep reuses the previous map without re-marking beams. |
+| 2. Map manager | On a new sweep | Marks the SLAM overlay, rebuilds the inflation layer, composes the costmap, and rebuilds the clearance distance field when the composed grid changes. A repeated sweep reuses the previous map and field without re-marking beams. |
 | 3. Global planner | On demand | Runs the selected planner (A*, D*-Lite, or RRT) when the goal, map generation, or replan period changes. Produces a topological waypoint guide. |
-| 4. TEB local planner | Every cycle | Optimizes speed and steering over a fixed horizon under the Ackermann limits and obstacle clearance. |
+| 4. TEB local planner | Every cycle | Optimizes speed and steering over a fixed horizon under the Ackermann limits and obstacle clearance, reading the pre-computed distance field instead of building one. |
 | 5. Output converter | Every cycle | Publishes the first plan step as the next pose and the two commands. |
 
 Each stage returns a status. A non-`Valid` status halts the cycle immediately: later stages do not run, the output carries that status, and the numeric fields are NaN. There is no silent fallback to a previous plan, zero command, or alternative algorithm. This fail-stop behaviour is what makes a failed map update, a missing path, or an invalid sensor sample visible to the host.
@@ -149,9 +149,25 @@ function UPDATE_MAP(pose, lidar, is_new_sweep):
         else Free if any layer is Free
         else Unknown
 
+    if the composed map changed:
+        rebuild the clearance distance field from the composed grid
+        (Felzenszwalb-Huttenlocher, one pass over the grid; the field is a
+         non-owning view of caller-supplied storage)
+
     increment the map generation if the composed map changed
     return Valid
 ```
+
+The map manager owns the clearance distance field. The rebuild trigger is the
+composed grid, not the sweep flag: a new sweep that composes to the same grid
+pays nothing, and a first successful map always builds the field. The local
+planner reads the field through the same non-owning view and never builds one;
+a field whose geometry does not match the incoming costmap is a `Fault`, not a
+silent rebuild. The field at a cell centre bounds the pose clearance from below
+by half a diagonal, so the exact `clearance()` scan is still used where the
+field cannot prove the pose clear, and the final rollout gate stays exact at
+`ROBOT_RADIUS_M`. On the car this costs one rebuild per LiDAR sweep rather than
+one per control cycle.
 
 Two properties matter for a slow LiDAR:
 
@@ -228,12 +244,12 @@ J = sum over trajectory points of:
       + w_steer_change * (steering_k - steering_{k-1})^2
 ```
 
-The guide term pulls the trajectory toward the global route. The obstacle term penalizes any point closer than the robot radius to a blocked cell. The speed term tracks the reference speed, while the acceleration and steering-change terms discourage abrupt commands. All weights are runtime configuration; the core supplies no defaults.
+The guide term pulls the trajectory toward the global route. The obstacle term penalizes any point closer than the robot radius to a blocked cell, using the pre-computed distance field where it can prove the point clear and the exact `clearance()` scan otherwise. The speed term tracks the reference speed, while the acceleration and steering-change terms discourage abrupt commands. All weights are runtime configuration; the core supplies no defaults.
 
 The optimizer is a projected finite-difference descent:
 
 ```text
-function TEB(pose, initial_speed, initial_steering, guide, costmap, config):
+function TEB(pose, initial_speed, initial_steering, guide, costmap, distance_field, config):
     x = [initial_speed repeated N, initial_steering repeated N]
     x = project_onto_limits(x)
     J = cost(x)
@@ -345,6 +361,38 @@ A run succeeds only when all of the following hold:
 3. Every cycle returns `Valid`; `NoPath`, `StaleSensor`, `PlannerTimeout`, and `Fault` terminate the run.
 4. The run completes within the cycle limit.
 
-The simulation uses a target speed of 0.3 m/s. In the `-O2` build, A* reaches the goal in 545 cycles and RRT in 426 cycles; D*-Lite, with its final 0.45 m soft target, stops with `NoPath` at cycle 201 in this physical configuration. Runs are built with `-O2 -Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`; compilation and the startup guard pass. Exact final poses and the D*-Lite limitation are in `sim/README.md`.
+The wall harness is a baseline, not a certification test. It sits close enough
+to a boolean decision boundary that contraction of floating-point multiply-adds
+changes the outcome: in the pinned mode A* reaches the goal in 450 cycles and
+RRT in 415, while D*-Lite exhausts the 800-cycle cap 1.49 m short of the goal
+(final 7.021774292, 6.876531124 for a goal at 8.0, 8.0).
+
+The certification scenario is `sim/acceptance_sim`: two scenarios constructed so
+that no boolean decision lies within 0.1 m of its threshold.
+
+| Scenario | Planner | Cycles | Min clearance, m |
+|---|---|---|---|
+| `corridor` | A* / D*-Lite / RRT | 166 / 166 / 163 | 0.572 / 0.619 / 0.684 |
+| `box` | A* / D*-Lite / RRT | 338 / 340 / 469 | 0.091 / 0.091 / 0.086 |
+
+All six runs pass, and each ends with a status-trace hash that is identical
+across optimisation levels within a contraction mode.
+
+The build pins `-ffp-contract=off` on the core interface target, so the host
+build and every consumer linking it inherit one rounding mode
+[FROM: Phase A approval, Task 5]. The pin is what makes a result reproducible:
+the wall D*-Lite run succeeds with contraction on and fails with it off, while
+the acceptance scenarios pass 3/3 in both modes. The ESP32 build compiles the
+sources itself and must pass the same flag on its side.
+
+`acceptance_sim` also has a `sweep` mode that repeats each scenario at the
+nominal start pose and four ±1 mm corners. In the pinned build `box/dstar`
+passes 5/5, `box/astar` 4/5 and `box/rrt` 3/5; every miss is `reason=max_cycles`,
+never a clearance violation, and the two short runs remain open
+[FROM: Phase B measurement, Task 4].
+
+Runs are built with `-O2 -Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`;
+compilation and the startup guard pass. Exact commands, hashes and per-cycle
+traces are in `sim/README.md`.
 
 The simulation validates the interaction of the stages, the map/inflation pipeline, the guide smoothing, the local planner's feasibility checks, and the output contract. It is not a hardware test: the plant is ideal, there is no sensor or actuator noise, and the ESP32-S3 execution time is not measured. Those measurements remain part of the physical commissioning step.
