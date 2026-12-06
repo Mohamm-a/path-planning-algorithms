@@ -7,6 +7,12 @@
 //      reusing the straight-ahead no-goal guide.
 //   2. C3: horizon_steps above kMaxHorizonSteps returns Fault.
 //   3. L1/L2: overlapping grid and TEB workspace storage returns Fault.
+//   4. Occupied goal returns NoPath with Reason::GoalOccupied.
+//   5. Arrival returns GoalReached with zero commands.
+//   6. A tiny expansion budget returns PlannerTimeout with
+//      Reason::PlannerBudgetExhausted, then resumes and completes.
+//   7. Unknown space is traversable at UNKNOWN_SPEED_MPS.
+//   8. A Valid command never lies in the (0, MIN_SPEED_MPS) stall band.
 
 #include <algorithm>
 #include <cmath>
@@ -79,7 +85,8 @@ struct Fixture {
     }
 
     Core make(std::size_t horizon = kHorizon, real* aliased_grad = nullptr,
-              map::CellState* aliased_slam = nullptr) {
+              map::CellState* aliased_slam = nullptr,
+              std::size_t max_expansions = 10000) {
         global_planner::PlannerWorkspace ws{};
         ws.capacity = kCells;
         ws.g_cost = g.data();
@@ -105,8 +112,10 @@ struct Fixture {
         tw.field_index_capacity = field_index.size();
         tw.field_index = field_index.data();
 
+        global_planner::GlobalPlannerConfig pc = planner_config();
+        pc.max_expansions = max_expansions;
         return Core(
-            teb_config(horizon), planner_config(),
+            teb_config(horizon), pc,
             map::GridMap{Point2D{0, 0}, kN, kN, fixed.data()},
             map::MutableGridMap{Point2D{0, 0}, kN, kN,
                                 aliased_slam == nullptr ? slam.data()
@@ -276,12 +285,125 @@ int test_stale_timeouts() {
     return accepted && stale && repeated ? 0 : 1;
 }
 
+// R4: an Occupied goal is a planning outcome, not a Fault.
+int test_occupied_goal() {
+    Fixture f;
+    Core core = f.make();
+    if (core.initialize() != Status::Valid) {
+        std::printf("R4 initialize failed\n");
+        return 1;
+    }
+    const Point2D goal{3.0f, 2.0f};
+    // (3.0 m, 2.0 m) at 0.05 m/cell, origin (0, 0).
+    f.fixed[40 * kN + 60] = map::CellState::Occupied;
+    const Output out = core.step(
+        snapshot(1.0, Pose2D{2.0f, 2.0f, 0.0f}, goal, true));
+    const bool ok = out.status == Status::NoPath &&
+                    out.reason == Reason::GoalOccupied &&
+                    std::isnan(out.next_pose.x) && std::isnan(out.next_pose.y);
+    std::printf("R4 occupied_goal status=%d reason=%d ok=%d\n",
+                static_cast<int>(out.status), static_cast<int>(out.reason),
+                ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+// R5: inside GOAL_TOLERANCE_M the core reports GoalReached and commands zero.
+int test_goal_reached() {
+    Fixture f;
+    Core core = f.make();
+    if (core.initialize() != Status::Valid) {
+        std::printf("R5 initialize failed\n");
+        return 1;
+    }
+    const Pose2D pose{2.0f, 2.0f, 0.3f};
+    const Point2D goal{2.1f, 2.0f};  // 0.1 m away
+    const Output out = core.step(snapshot(1.0, pose, goal, true));
+    const bool ok = out.status == Status::GoalReached &&
+                    out.reason == Reason::None && out.v_cmd == real(0) &&
+                    out.delta_cmd == real(0) && out.next_pose.x == pose.x &&
+                    out.next_pose.y == pose.y &&
+                    out.next_pose.theta == pose.theta;
+    std::printf("R5 goal_reached status=%d reason=%d v=%.3f delta=%.3f ok=%d\n",
+                static_cast<int>(out.status), static_cast<int>(out.reason),
+                static_cast<double>(out.v_cmd),
+                static_cast<double>(out.delta_cmd), ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+// R6/R8: a small expansion budget times out with the resumable reason, resumes
+// across cycles, completes, and never commands a speed in the stall band.
+int test_budget_resume() {
+    Fixture f;
+    Core core = f.make(kHorizon, nullptr, nullptr, 4);
+    if (core.initialize() != Status::Valid) {
+        std::printf("R6 initialize failed\n");
+        return 1;
+    }
+    const Pose2D pose{2.0f, 2.0f, 0.0f};
+    const Point2D goal{3.0f, 2.0f};
+    bool saw_timeout = false;
+    bool bad_timeout_reason = false;
+    Output out{};
+    int cycles = 0;
+    for (; cycles < 120; ++cycles) {
+        const double t = 1.0 + 0.1 * static_cast<double>(cycles);
+        out = core.step(snapshot(t, pose, goal, cycles == 0));
+        if (out.status == Status::PlannerTimeout) {
+            saw_timeout = true;
+            bad_timeout_reason =
+                bad_timeout_reason ||
+                out.reason != Reason::PlannerBudgetExhausted;
+            continue;
+        }
+        break;
+    }
+    bool ok = saw_timeout && !bad_timeout_reason &&
+              out.status == Status::Valid && out.reason == Reason::None;
+    if (ok) {
+        const real speed = std::fabs(out.v_cmd);
+        ok = speed == real(0) ||
+             speed >= static_cast<real>(MIN_SPEED_MPS) - real(1e-5);
+    }
+    std::printf(
+        "R6/R8 budget_resume timeout=%d bad_reason=%d cycles=%d status=%d "
+        "v=%.3f ok=%d\n",
+        saw_timeout ? 1 : 0, bad_timeout_reason ? 1 : 0, cycles,
+        static_cast<int>(out.status), static_cast<double>(out.v_cmd),
+        ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+// R7: Unknown space is traversable and capped at UNKNOWN_SPEED_MPS.
+int test_unknown_traversal() {
+    Fixture f;
+    Core core = f.make();
+    if (core.initialize() != Status::Valid) {
+        std::printf("R7 initialize failed\n");
+        return 1;
+    }
+    // No layer has information: every composed cell is Unknown.
+    std::fill(f.fixed.begin(), f.fixed.end(), map::CellState::Unknown);
+    const Output out = core.step(
+        snapshot(1.0, Pose2D{2.0f, 2.0f, 0.0f}, Point2D{3.0f, 2.0f}, true));
+    const real speed = std::fabs(out.v_cmd);
+    const bool ok = out.status == Status::Valid &&
+                    speed <= static_cast<real>(UNKNOWN_SPEED_MPS) + real(1e-5) &&
+                    (speed == real(0) ||
+                     speed >= static_cast<real>(MIN_SPEED_MPS) - real(1e-5));
+    std::printf("R7 unknown_traversal status=%d reason=%d v=%.3f ok=%d\n",
+                static_cast<int>(out.status), static_cast<int>(out.reason),
+                static_cast<double>(out.v_cmd), ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
     const int failures = test_no_goal_cache() + test_horizon_bound() +
                          test_teb_alias() + test_grid_alias() +
-                         test_stale_timeouts();
+                         test_stale_timeouts() + test_occupied_goal() +
+                         test_goal_reached() + test_budget_resume() +
+                         test_unknown_traversal();
     std::printf("RESULT %s failures=%d\n", failures == 0 ? "PASS" : "FAIL",
                 failures);
     return failures == 0 ? 0 : 1;

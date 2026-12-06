@@ -45,12 +45,17 @@ struct MutableGridMap {
                                // null only when width * height is 0
 };
 
-// Signed clearance from p to the nearest blocked cell centre (Occupied or
-// Unknown) or to the grid boundary. The cell-centre distance is reduced by
-// half a cell diagonal, so the value is the distance to the conservative
-// cell footprint rather than to a point. The result is negative outside the
-// grid. This is the single clearance definition used by A*, D*-Lite, RRT,
-// smoothing and TEB [FROM: user approval, clearance unification].
+// Signed clearance from p to the nearest Occupied cell centre or to the grid
+// boundary. The cell-centre distance is reduced by half a cell diagonal, so
+// the value is the distance to the conservative cell footprint rather than to
+// a point. The result is negative outside the grid. This is the single
+// clearance definition used by A*, D*-Lite, RRT, smoothing and TEB
+// [FROM: user approval, clearance unification].
+//
+// Unknown cells are NOT obstacles here: unknown space is traversable,
+// optimistically, and TEB limits entry speed through UNKNOWN_SPEED_MPS
+// [FROM: user approval, current task]. Only Occupied cells (fixed borders,
+// sensed endpoints and inflation) constrain clearance.
 inline real clearance(const GridMap& g, Point2D p, real search_radius) {
     if (!(kCellResolution_m > real(0)) || g.width == 0 || g.height == 0 ||
         g.cells == nullptr || !std::isfinite(p.x) || !std::isfinite(p.y) ||
@@ -87,7 +92,7 @@ inline real clearance(const GridMap& g, Point2D p, real search_radius) {
 
     for (std::size_t iy = iy0; iy <= iy1; ++iy) {
         for (std::size_t ix = ix0; ix <= ix1; ++ix) {
-            if (g.cells[iy * g.width + ix] == CellState::Free) {
+            if (g.cells[iy * g.width + ix] != CellState::Occupied) {
                 continue;
             }
             const Point2D c{
@@ -105,9 +110,11 @@ inline GridMap as_const(const MutableGridMap& grid) {
     return GridMap{grid.origin, grid.width, grid.height, grid.cells};
 }
 
-// Non-owning storage and view of the clearance distance field over the
-// composed grid. Entry i is the value map::clearance() would return at cell i's
-// centre, so a planner can read it instead of rescanning cells.
+// Non-owning storage and view of the Occupied clearance distance field over
+// the composed grid. Entry i is the value map::clearance() would return at cell
+// i's centre, so a planner can read it instead of rescanning cells. Unknown
+// cells contribute no source: they are traversable [FROM: user approval,
+// current task].
 //
 // GridMapManager::update() rebuilds it only when the composed grid content
 // changed: a sweep that marks no new cell cannot change any clearance value, so

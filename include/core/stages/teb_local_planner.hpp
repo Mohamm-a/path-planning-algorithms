@@ -4,9 +4,15 @@
 // section 2].
 //
 // Ackermann limits are compile-time placeholders in placeholders.hpp
-// (PH-0001, PH-0002, PH-0004, PH-0018, PH-0019, PH-0020, PH-0008). The minimum
-// turn radius (old PH-0003) is derived as wheelbase / tan(max steer), so it is
-// not stored separately [FROM: user answer, TEB Phase A approval].
+// (PH-0001, PH-0002, PH-0004, PH-0019, PH-0020, PH-0008). The minimum turn
+// radius (old PH-0003) is derived as wheelbase / tan(max steer), so it is not
+// stored separately [FROM: user answer, TEB Phase A approval].
+//
+// The body is a 3-circle covering of the rectangular footprint
+// (PH-0024 to PH-0026): three equal circles of radius ROBOT_WIDTH_M / 2 along
+// the base_link x axis. Every circle is checked for collision, so the local
+// planner enforces the full body while the global guide uses the narrower
+// inscribed half-width [FROM: user approval, current task].
 //
 // No allocation occurs inside solve(): every per-call buffer is caller-owned
 // and supplied through TebWorkspace [FROM: user approval, Q2].
@@ -76,28 +82,32 @@ struct TebConfig {
     real step_size;             // m or rad per unit gradient; > 0; halved on rejection
     real fd_epsilon;            // finite-difference perturbation; > 0
     real w_guide;               // >= 0; squared distance to the global guide
-    real w_obstacle;            // >= 0; squared clearance violation (robot radius)
+    real w_obstacle;            // >= 0; squared clearance violation (footprint circle radius)
     real w_speed;               // >= 0; squared speed error to target_speed
     real w_accel;               // >= 0; squared speed change between steps
     real w_steer_change;        // >= 0; squared steering change between steps
-    // Extra clearance the optimizer aims for, on top of ROBOT_RADIUS_M. The
-    // obstacle cost and the field gate target
-    // `ROBOT_RADIUS_M + planning_margin_m`, so a plan that converges a fraction
-    // of a millimetre inside its target is still outside the physical radius.
-    // The final hard safety check is unchanged and uses ROBOT_RADIUS_M exactly,
-    // so this never widens the collision boundary [FROM: user decision, current
-    // task]. >= 0; 0 plans at the physical limit.
+    // Extra clearance the optimizer aims for, on top of every footprint circle
+    // radius. The obstacle cost and the field gate target
+    // `circle_radius + planning_margin_m`, so a plan that converges a fraction
+    // of a millimetre inside its target is still outside the physical circle.
+    // The final hard safety check is unchanged and uses the circle radius
+    // exactly, so this never widens the collision boundary [FROM: user
+    // decision, current task]. >= 0; 0 plans at the physical limit.
     real planning_margin_m;     // m
 };
 
 // Local plan for one control cycle. Commands and trajectory are valid only
 // when status is Status::Valid. Otherwise v_cmd and delta_cmd are NaN and
 // trajectory is empty, so a faulted or no-path plan cannot be used silently.
+// Status::GoalReached is the one successful exception: v_cmd and delta_cmd are
+// exactly zero, the trajectory is empty, and the output converter reports the
+// current pose [FROM: user approval, current task].
 struct LocalPlan {
     real v_cmd;                      // m/s; speed for the first step
     real delta_cmd;                  // rad; steering for the first step; + = left
     PoseView trajectory;             // horizon_steps + 1 poses, start first; map frame
     Status status = Status::Fault;   // no-silent-fallback default
+    Reason reason = Reason::None;    // why status has this value
 };
 
 // TEB local planner interface.
@@ -108,7 +118,10 @@ public:
     // Optimizes speed and steering over the horizon, starting at snapshot.pose
     // with odometry.forward_speed and snapshot.steering_angle as initial state.
     // Returns Status::NoPath when the guide or costmap leaves no collision-free
-    // trajectory, and propagates any non-Valid input status.
+    // trajectory, and propagates any non-Valid input status. Returns
+    // Status::GoalReached, with zero commands, when the pose is within
+    // GOAL_TOLERANCE_M of a finite snapshot goal [FROM: user approval, current
+    // task].
     //
     // `field` is the clearance distance field for exactly this costmap, built
     // by GridMapManager when the composed grid last changed. A field whose

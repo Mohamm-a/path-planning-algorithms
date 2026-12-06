@@ -43,7 +43,7 @@ poses.
 `Status::Fault` rather than allocating or truncating. The same rule already
 applied to the global planner (`PlannerWorkspace`, `WaypointBuffer`) and to every
 map layer, which are non-owning views. `PlannerWorkspace` now also carries two
-caller-owned exact cell-clearance caches, one for the robot radius and one for
+caller-owned exact cell-clearance caches, one for the guide radius and one for
 the smoothing radius; both are reset at the start of every plan.
 
 **Why.** A dynamic allocation in an RTOS control loop adds an unbounded worst-case
@@ -152,8 +152,8 @@ terms [FROM: Phase A approval, A1-A7]:
 |---|---|
 | Build the clearance distance field in the map manager, not in TEB | `clearance()` scans ~200 cells per pose; a field lookup is O(1). The field describes the composed grid, so `GridMapManager::update()` rebuilds it only when that grid changes: once per lidar sweep on the car, not once per 100 ms cycle [FROM: Phase A approval, Task 1] |
 | Call `clearance()` only when the field cannot prove the pose clear | The field at the cell centre bounds the pose clearance from below by half a diagonal. If `field >= radius + half_diag` the violation is exactly zero, so skipping the scan changes no cost |
-| Keep the final safety gate exact | 12 calls per cycle decide `NoPath`. Those stay on `map::clearance()` at exactly `ROBOT_RADIUS_M` |
-| Aim the descent at `ROBOT_RADIUS_M + planning_margin_m` (0.03 m) | The descent is iteration-limited: a failing cycle had all 100 iterations accepted with the cost still falling, and settled 1.03 mm inside its target. Aiming 0.03 m wider leaves the accepted plan outside the physical radius without adding iterations |
+| Keep the final safety gate exact | 12 trajectory poses × 3 footprint circles = 36 calls per cycle decide `NoPath`. Those stay on `map::clearance()` at exactly the circle radius |
+| Aim the descent at the circle radius + `planning_margin_m` (0.03 m) | The descent is iteration-limited: a failing cycle had all 100 iterations accepted with the cost still falling, and settled 1.03 mm inside its target. Aiming 0.03 m wider leaves the accepted plan outside the physical circle without adding iterations |
 | Squared guide distances, no `std::hypot` | TEB's guide cost is `dg²`, so the square root was never needed. This is a numerical re-baseline, accepted |
 | Bounding-box segment pruning | A segment whose box is farther than the best distance found cannot be nearest |
 
@@ -163,7 +163,10 @@ the wall-end corner, which is why the sim runs 12 and TEB caps short guides at
 1.64 ms for D*-Lite on the wall run (median of three). RRT's budget went to
 4000 nodes in that change and back to 1000 here: nearest-neighbour search is
 O(n^2), so the host worst step fell from 17.6 ms to 5.2 ms and box/RRT still
-passes [FROM: Phase B measurement, Task 2].
+passes [FROM: Phase B measurement, Task 2]. Those host numbers predate the
+3-circle footprint: the body now evaluates three obstacle centres per pose
+instead of one, so the current TEB cost is higher and no updated host timing is
+claimed here. The ESP32 measurement is still the hardware team's step 2.
 
 ## Q8 — pose source
 
@@ -199,11 +202,14 @@ table can be checked against them.
 
 TEB's projected descent starts from one guess that holds the current steering
 angle. When that rollout already collides, the descent spends its whole
-iteration budget recovering and still stops short: at the `box/rrt` failure all
-100 iterations were accepted with the cost still falling, and the plan settled
-1.03 mm inside `ROBOT_RADIUS_M` [FROM: probe of `TebLocalPlanner::solve()`,
-recorded in `docs/hardware_integration.md`]. `planning_margin_m` at 0.03 m
-absorbs that gap; it does not remove it.
+iteration budget recovering and still stops short: at the former `box/rrt`
+failure all 100 iterations were accepted with the cost still falling, and the
+plan settled 1.03 mm inside the old 0.15 m circle [FROM: probe of
+`TebLocalPlanner::solve()`, recorded in `docs/hardware_integration.md`].
+`planning_margin_m` at 0.03 m absorbs that gap; it does not remove it. The
+floor-feedback overhaul resolved the nominal `box/rrt` run by changing the
+collision model to the 3-circle footprint and the guide to the inscribed
+half-width, not by tuning the margin [FROM: Phase B measurement, current task].
 
 Proposed fix, not implemented and not measured: seed the descent with a small,
 deterministic set of constant-curvature rollouts at the current speed — the

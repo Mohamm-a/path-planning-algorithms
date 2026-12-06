@@ -367,11 +367,13 @@ void distance_transform_1d(const real* f, real* d, std::size_t n,
     }
 }
 
-// Builds the cell-centre clearance field for the composed grid. Entry i is
-//   min(grid-border distance, sqrt(nearest blocked cell centre) - half diagonal)
+// Builds the cell-centre Occupied clearance field for the composed grid. Entry
+// i is
+//   min(grid-border distance, sqrt(nearest Occupied cell centre) - half diagonal)
 // which is exactly map::clearance() evaluated at that cell centre: the same
-// source set (anything that is not Free), the same half-diagonal reduction and
-// the same border term [FROM: Phase A approval, A2].
+// source set (Occupied only; Unknown is traversable), the same half-diagonal
+// reduction and the same border term [FROM: Phase A approval, A2; Occupied-only
+// split FROM: user approval, current task].
 bool build_clearance_field(const GridMap& g, real* field, real* scratch,
                            std::size_t* index) {
     const std::size_t w = g.width;
@@ -389,7 +391,7 @@ bool build_clearance_field(const GridMap& g, real* field, real* scratch,
                         static_cast<real>(h) * static_cast<real>(h);
 
     for (std::size_t i = 0; i < w * h; ++i) {
-        field[i] = g.cells[i] == CellState::Free ? far_sq : real(0);
+        field[i] = g.cells[i] == CellState::Occupied ? real(0) : far_sq;
     }
 
     // Columns, written back with a stride of one row.

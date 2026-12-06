@@ -97,8 +97,8 @@
 
 <div class="instructions">
   <p><strong>Instructions</strong></p>
-  <p>These values are approved and compiled into <code>placeholders.hpp</code>; all 18 configured rows are RESOLVED in <code>UNKNOWNS.md</code>.</p>
-  <p>All 18 configured values are shown in the units used by the core.</p>
+  <p>These values are approved and compiled into <code>placeholders.hpp</code>; all 23 configured rows are RESOLVED in <code>UNKNOWNS.md</code>.</p>
+  <p>All 23 configured values are shown in the units used by the core.</p>
 </div>
 
 <table>
@@ -211,11 +211,46 @@
       <td class="value">0.1</td>
     </tr>
     <tr>
-      <td class="id">PH-0018</td>
-      <td class="var">ROBOT_RADIUS_M</td>
-      <td>Radius of the circle that fully encloses the robot footprint</td>
+      <td class="id">PH-0024</td>
+      <td class="var">ROBOT_WIDTH_M</td>
+      <td>Overall body width; half of it is the inscribed guide radius</td>
       <td>meters (m)</td>
-      <td class="value">0.15</td>
+      <td class="value">0.20</td>
+    </tr>
+    <tr>
+      <td class="id">PH-0025</td>
+      <td class="var">ROBOT_FRONT_EXTENT_M</td>
+      <td>Forward body extent from the rear axle</td>
+      <td>meters (m)</td>
+      <td class="value">0.30</td>
+    </tr>
+    <tr>
+      <td class="id">PH-0026</td>
+      <td class="var">ROBOT_REAR_EXTENT_M</td>
+      <td>Rearward body extent from the rear axle</td>
+      <td>meters (m)</td>
+      <td class="value">0.06</td>
+    </tr>
+    <tr>
+      <td class="id">PH-0027</td>
+      <td class="var">GOAL_TOLERANCE_M</td>
+      <td>Distance to the goal at which the core reports GoalReached</td>
+      <td>meters (m)</td>
+      <td class="value">0.20</td>
+    </tr>
+    <tr>
+      <td class="id">PH-0028</td>
+      <td class="var">MIN_SPEED_MPS</td>
+      <td>Smallest nonzero commanded speed</td>
+      <td>meters per second (m/s)</td>
+      <td class="value">0.1</td>
+    </tr>
+    <tr>
+      <td class="id">PH-0029</td>
+      <td class="var">UNKNOWN_SPEED_MPS</td>
+      <td>Speed cap while in or entering unknown space</td>
+      <td>meters per second (m/s)</td>
+      <td class="value">0.1</td>
     </tr>
     <tr>
       <td class="id">PH-0019</td>
@@ -234,7 +269,7 @@
     <tr>
       <td class="id">PH-0021</td>
       <td class="var">PATH_SMOOTH_MARGIN_M</td>
-      <td>Clearance added to the robot radius for path smoothing (0 = footprint only)</td>
+      <td>Clearance added to the inscribed guide radius for path smoothing (0 = inscribed radius only)</td>
       <td>meters (m)</td>
       <td class="value">0.0</td>
     </tr>

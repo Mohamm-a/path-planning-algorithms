@@ -6,13 +6,16 @@
 //   timestamp = snapshot.timestamp
 //   frame_id  = Frame::Map       [FROM: AGENTS.md section 2]
 //   status    = plan status, or Fault when the plan cannot give a next pose.
+//   reason    = plan reason (diagnostic only).
 //
 // The commands are copied from the plan rather than re-derived from
 // trajectory[0], which is the current pose and holds no command
 // [FROM: user approval, Q5].
 // When the plan is not Valid, next_pose, v_cmd and delta_cmd are NaN, so a
 // faulted or no-path result cannot be used silently [FROM: teb_local_planner.hpp
-// convention]. Angle normalization to (-pi, pi] is done by the facade.
+// convention]. GoalReached is the exception: it reports the current pose and
+// exactly zero commands, so the host can stop [FROM: user approval, current
+// task]. Angle normalization to (-pi, pi] is done by the facade.
 
 #include "core/stages/output_converter.hpp"
 
@@ -28,11 +31,21 @@ Output OutputConverter::convert(const teb::LocalPlan& plan,
     out.timestamp = snapshot.timestamp;
     out.frame_id = Frame::Map;
 
+    if (plan.status == Status::GoalReached) {
+        out.next_pose = snapshot.pose;
+        out.v_cmd = real(0);
+        out.delta_cmd = real(0);
+        out.status = Status::GoalReached;
+        out.reason = plan.reason;
+        return out;
+    }
+
     if (plan.status != Status::Valid) {
         out.next_pose = Pose2D{nan, nan, nan};
         out.v_cmd = nan;
         out.delta_cmd = nan;
         out.status = plan.status;
+        out.reason = plan.reason;
         return out;
     }
 
@@ -42,6 +55,7 @@ Output OutputConverter::convert(const teb::LocalPlan& plan,
         out.v_cmd = nan;
         out.delta_cmd = nan;
         out.status = Status::Fault;
+        out.reason = Reason::BufferInvalid;
         return out;
     }
 
@@ -49,6 +63,7 @@ Output OutputConverter::convert(const teb::LocalPlan& plan,
     out.v_cmd = plan.v_cmd;
     out.delta_cmd = plan.delta_cmd;
     out.status = Status::Valid;
+    out.reason = plan.reason;
     return out;
 }
 

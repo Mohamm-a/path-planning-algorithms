@@ -25,9 +25,11 @@ struct PointView {
 
 // Topological guide produced by a global planner.
 // waypoints is ordered from start to goal, in the map frame (m).
-// It is empty unless status is Status::Valid.
+// It is empty unless status is Status::Valid. reason is diagnostic and never
+// changes the guide itself [FROM: user approval, current task].
 struct GlobalGuide {
     Status status;
+    Reason reason;
     PointView waypoints;
 };
 
@@ -92,13 +94,27 @@ struct RrtWorkspace {
     std::uint32_t rng_state;          // scratch PRNG state (reset per plan)
 };
 
+// Suspended A* search state. An A* search that exhausts its per-call expansion
+// budget keeps its open list, g-costs, parents and closed flags here, so the
+// next call with the same start cell, goal cell and map generation continues
+// instead of restarting. Any key change discards the state. The cost of the
+// previous guide is unaffected: the core keeps using it while the search
+// resumes [FROM: user approval, current task].
+struct AStarState {
+    bool running = false;           // a suspended search is resumable
+    std::size_t start_cell = 0;
+    std::size_t goal_cell = 0;
+    std::uint64_t map_generation = 0;
+    std::size_t heap_size = 0;      // open-list entries at suspension
+};
+
 // Caller-owned scratch memory for one search (non-owning pointers). The
 // A* fields cover at least `capacity` cells, and capacity must be >= width *
 // height of the grid being planned. D* and RRT use their nested workspaces.
 // A smaller capacity or a null pointer returns Status::Fault. The two
-// clearance caches memoize exact cell-centre queries for the robot radius and
+// clearance caches memoize exact cell-centre queries for the guide radius and
 // the smoothing radius; each covers `capacity` reals. Both must be distinct
-// caller-owned arrays. They are reset at the start of every plan().
+// caller-owned arrays. They are reset whenever a search (re)starts.
 struct PlannerWorkspace {
     std::size_t capacity;      // cells covered by each A* array below
     real* g_cost;              // cost from start, in cell units
@@ -106,8 +122,9 @@ struct PlannerWorkspace {
     bool* closed;              // expanded flag
     std::size_t* heap;         // open list: binary heap of cell indices
     std::size_t* heap_slot;    // heap position of each cell, or not-in-heap
-    real* clearance_robot;     // exact cell-centre clearance at ROBOT_RADIUS_M
+    real* clearance_robot;     // exact cell-centre clearance at guide radius
     real* clearance_smooth;    // exact cell-centre clearance at smooth radius
+    AStarState astar;          // suspended A* state
     DStarWorkspace dstar;      // persistent D*-Lite state
     RrtWorkspace rrt;          // per-call RRT tree
 };
@@ -129,10 +146,17 @@ public:
 
     // Plans from start to goal over the given composed grid. Map-frame
     // positions are converted to cells with kCellResolution_m and the grid
-    // origin. Cells that are not Free are not traversable (see
-    // Status::NoPath). Start or goal Occupied, or outside the grid, returns
+    // origin. Unknown cells are traversable (optimistic planning); Occupied
+    // cells are not. An Occupied start or goal returns Status::NoPath with
+    // Reason::StartOccupied or Reason::GoalOccupied, because it is a planning
+    // outcome, not a malformed input. A point outside the grid returns
     // Status::Fault.
+    //
+    // map_generation is GridMapManager::map_generation(). A* uses it to decide
+    // whether a suspended search may resume; the value must identify the grid
+    // content, so a changed map never resumes stale state.
     virtual GlobalGuide plan(Point2D start, Point2D goal, map::GridMap map,
+                             std::uint64_t map_generation,
                              const GlobalPlannerConfig& config,
                              PlannerWorkspace& workspace,
                              WaypointBuffer& out) const = 0;

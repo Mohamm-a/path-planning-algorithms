@@ -51,7 +51,7 @@ algorithm code does not have to change to match our conventions.
 
 ## 3. Placeholders we can supply
 
-We can provide most of the 17 values in `placeholders.hpp` from the car hardware. We will send
+We can provide most of the 23 values in `placeholders.hpp` from the car hardware. We will send
 measured values separately.
 
 | Placeholder                         | Source                                           |
@@ -61,7 +61,8 @@ measured values separately.
 | `MAX_SPEED_MPS`, `MAX_ACCEL_MPS2`   | Motor + L298N, measured with the encoder         |
 | `LIDAR_MOUNT_X_M/Y_M/THETA_RAD`     | Measured; TF-Luna on the scan servo              |
 | `LIDAR_MAX_RANGE_M`                 | TF-Luna datasheet (8 m), maybe derated indoors   |
-| `ROBOT_RADIUS_M`                    | Chassis size                                     |
+| `ROBOT_WIDTH_M`, `ROBOT_FRONT_EXTENT_M`, `ROBOT_REAR_EXTENT_M` | Chassis size; the current values are provisional floor-test dimensions |
+| `GOAL_TOLERANCE_M`, `MIN_SPEED_MPS`, `UNKNOWN_SPEED_MPS` | Navigation policy; supplied by the user |
 | `SENSOR_STALE_TIMEOUT_S`            | Must allow for a 5 s sweep (see Q3)              |
 | `MAP_RESOLUTION_M`, `INFLATION_RADIUS_M`, `GLOBAL_PLANNER_REPLAN_PERIOD_S`, `PATH_SMOOTH_*` | Tuning; your proposal, checked against memory |
 

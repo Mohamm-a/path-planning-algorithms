@@ -102,12 +102,66 @@
 #define GLOBAL_PLANNER_REPLAN_PERIOD_S 0.1
 #endif
 
-// PH-0018: radius of the circle circumscribing the robot footprint. Unit: m.
-// 0.15 m: deliberate reduction; the circle no longer encloses the full chassis
-// body [FROM: user decision, current task].
-// Affects: TEB local planner (obstacle cost and collision check).
-#ifndef ROBOT_RADIUS_M
-#define ROBOT_RADIUS_M 0.15
+// Robot footprint, approved in the floor-feedback overhaul. The body is a
+// rectangle whose longitudinal axis is base_link +x and whose origin is the
+// rear axle [FROM: user decision, current task]:
+//   longitudinal span: [-ROBOT_REAR_EXTENT_M, +ROBOT_FRONT_EXTENT_M]
+//   lateral half-width: ROBOT_WIDTH_M / 2
+// The local planner approximates this rectangle with three equal circles of
+// radius ROBOT_WIDTH_M / 2 whose centres lie on the longitudinal axis at
+//   -ROBOT_REAR_EXTENT_M + r, midpoint, ROBOT_FRONT_EXTENT_M - r.
+// The end circles reach the body ends and the centres stay ordered when
+// ROBOT_FRONT_EXTENT_M + ROBOT_REAR_EXTENT_M >= ROBOT_WIDTH_M; initialize()
+// enforces that. The circles span the body length and the full width on the
+// centreline; the rectangle's corners lie outside them, which is the accepted
+// 3-circle approximation [ASSUMED: corner coverage is not required].
+// The global guide uses the inscribed half-width ROBOT_WIDTH_M / 2, so the
+// guide stays topological while TEB checks all three body circles.
+// [TODO: measure from CAD] PH-0024 to PH-0026 are provisional floor-test
+// dimensions; the hardware team resolves them on the next floor test.
+// [FROM: user decision, current task]
+
+// PH-0024: overall body width. Unit: m; the lateral half-width is half this.
+// Affects: TEB local planner (3-circle footprint) and global planners
+// (inscribed guide radius).
+#ifndef ROBOT_WIDTH_M
+#define ROBOT_WIDTH_M 0.20F
+#endif
+
+// PH-0025: forward body extent from the rear axle. Unit: m.
+// Affects: TEB local planner (front circle centre).
+#ifndef ROBOT_FRONT_EXTENT_M
+#define ROBOT_FRONT_EXTENT_M 0.30F
+#endif
+
+// PH-0026: rearward body extent from the rear axle. Unit: m.
+// Affects: TEB local planner (rear circle centre).
+#ifndef ROBOT_REAR_EXTENT_M
+#define ROBOT_REAR_EXTENT_M 0.06F
+#endif
+
+// PH-0027: distance to the goal at which the core reports GoalReached and
+// commands zero speed and steering. Unit: m.
+// Affects: status (GoalReached), TEB local planner.
+#ifndef GOAL_TOLERANCE_M
+#define GOAL_TOLERANCE_M 0.20F
+#endif
+
+// PH-0028: smallest nonzero speed the core will command. Unit: m/s. The
+// command set is {0} union [MIN_SPEED_MPS, MAX_SPEED_MPS], because the drive
+// motor stalls near 0.07 m/s and a command in (0, MIN_SPEED_MPS) would not
+// move the car reliably [FROM: floor-test measurement, current task].
+// Affects: TEB local planner (projection deadband).
+#ifndef MIN_SPEED_MPS
+#define MIN_SPEED_MPS 0.1F
+#endif
+
+// PH-0029: speed cap while the robot is in or entering an Unknown cell.
+// Unit: m/s. Unknown space is traversable, optimistically, at this cap; known
+// free space uses the normal speed limits [FROM: user decision, current task].
+// Affects: TEB local planner (unknown-space speed cap).
+#ifndef UNKNOWN_SPEED_MPS
+#define UNKNOWN_SPEED_MPS 0.1F
 #endif
 
 // PH-0019: maximum longitudinal acceleration magnitude. Unit: m/s^2.
@@ -122,17 +176,19 @@
 #define MAX_STEER_RATE_RADPS (3.14159265358979323846 / 3.0)
 #endif
 
-// PH-0021: clearance margin added to ROBOT_RADIUS_M when the global planner
-// smooths its path. Unit: m.
+// PH-0021: clearance margin added to the inscribed guide radius
+// (ROBOT_WIDTH_M / 2) when the global planner smooths its path. Unit: m.
 //
-// 0.0 means the guide is smoothed down to exactly ROBOT_RADIUS_M.
+// 0.0 means the guide is smoothed down to exactly ROBOT_WIDTH_M / 2.
 //
 // A 0.05 m margin (one cell) was evaluated against the box/rrt
 // -ffp-contract=off failure and reverted: it left that failure unchanged at
 // cycle 303 and made box/astar fail at cycle 156 in the contraction-on builds.
 // The rejected trajectory missed the radius by 1.03 mm, not by 1 ULP, so a
 // smoother margin cannot reach it. The lever is TEB's own planning clearance,
-// not the guide's [FROM: Phase B trace, current task].
+// not the guide's [FROM: Phase B trace, current task]. The guide radius is now
+// the inscribed half-width, so this margin widens the guide only; TEB enforces
+// the physical 3-circle body.
 // Affects: global planner (A*, D*-Lite and RRT path smoothing clearance).
 #ifndef PATH_SMOOTH_MARGIN_M
 #define PATH_SMOOTH_MARGIN_M 0.0

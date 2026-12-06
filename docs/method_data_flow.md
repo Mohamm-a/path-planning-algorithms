@@ -51,9 +51,10 @@ The `LidarView` is a pointer and a count. The caller owns the storage, and the c
 | `timestamp` | Cycle time, copied from the snapshot. |
 | `frame_id` | Always `Frame::Map`. |
 | `status` | One of the codes below. |
+| `reason` | Diagnostic reason for `status`. It never changes the control decision. |
 
-The commands come from the local plan, not from a conversion of `next_pose`. They describe the same first step, so a host may use either. When `status` is not `Valid`, `next_pose`, `v_cmd` and `delta_cmd` are all `NaN`.
-[FROM: user approval Q5, `src/output_converter.cpp`]
+The commands come from the local plan, not from a conversion of `next_pose`. They describe the same first step, so a host may use either. When `status` is not `Valid` and not `GoalReached`, `next_pose`, `v_cmd` and `delta_cmd` are all `NaN`. `GoalReached` is the success exception: `next_pose` is the current pose and both commands are exactly zero.
+[FROM: user approval Q5, `src/output_converter.cpp`; GoalReached FROM: user approval, current task]
 
 ## Status codes
 
@@ -62,12 +63,27 @@ The commands come from the local plan, not from a conversion of `next_pose`. The
 | `Valid` | Every stage succeeded. `next_pose` and the commands are usable. |
 | `NoPath` | The global guide or the local plan has no collision-free route. |
 | `StaleSensor` | A checked fast-sensor sample is older than `SENSOR_STALE_TIMEOUT_S`, or a newly delivered LiDAR sweep is older than `LIDAR_STALE_TIMEOUT_S`. |
-| `PlannerTimeout` | A* or D*-Lite exhausts `GlobalPlannerConfig::max_expansions`, or RRT exhausts `max_nodes`. |
+| `PlannerTimeout` | A* or D*-Lite exhausts `GlobalPlannerConfig::max_expansions`, or RRT exhausts `max_nodes`. A*/D*-Lite keep their search state and resume on the next call. |
 | `Fault` | Core not initialized, a non-finite pose or sensor time in the future, `teb_config.step_dt` not equal to `snapshot.dt`, an out-of-range configured value, no sweep ever mapped, or any invalid stage input. |
+| `GoalReached` | The pose is within `GOAL_TOLERANCE_M` of a finite goal. The output commands exactly zero speed and steering. |
 
-Stage order determines which code wins. Freshness is checked first, so a stale or future sensor is reported before any stage runs. `Fault` takes priority over `StaleSensor` when both occur. [FROM: src/core.cpp]
+Stage order determines which code wins. Freshness is checked first, so a stale or future sensor is reported before any stage runs. `Fault` takes priority over `StaleSensor` when both occur. Arrival is checked before the global guide and the planner: a reached goal reports `GoalReached` even when no route exists. [FROM: src/core.cpp]
 
 `Status` has no silent default. `Output::status` defaults to `Fault`, so an unset output is never read as valid. [FROM: include/core/core.hpp]
+
+### Reason codes
+
+`Reason` names the specific condition behind a status: the stale sensor
+(`StalePose`, `StaleLidar`, ...), the planning outcome (`StartOccupied`,
+`GoalOccupied`, `StartTooClose`, `GoalTooClose`, `NoPath`), the budget
+(`PlannerBudgetExhausted`), the local collision rejection (`LocalPlanBlocked`),
+or a setup/input failure (`NotInitialized`, `ConfigInvalid`, `DtMismatch`,
+`BufferInvalid`, `PoseInvalid`, `StateInvalid`, `NumericalFault`).
+
+On a `Valid` cycle `reason` is normally `None`. A valid cycle that keeps the
+previous guide while a bounded A*/D*-Lite search resumes reports
+`PlannerBudgetExhausted`, which is advisory only. [FROM: user approval, current
+task]
 
 ## Sensor timestamp staleness
 
@@ -87,13 +103,15 @@ whose timestamp is stamped at the start, while the 1.0 s fast-sensor budget
 still catches a stalled pose, encoder, gyro or steering source.
 [FROM: user approval Q3, `src/core.cpp`]
 
-After the checks, return `StaleSensor` if any checked sensor was stale, otherwise `Valid`. The thresholds are `SENSOR_STALE_TIMEOUT_S` (`PH-0005`, 1.0 s) and `LIDAR_STALE_TIMEOUT_S` (`PH-0023`, 5.5 s).
+After the checks, return `StaleSensor` if any checked sensor was stale, otherwise `Valid`. The thresholds are `SENSOR_STALE_TIMEOUT_S` (`PH-0005`, 1.0 s) and `LIDAR_STALE_TIMEOUT_S` (`PH-0023`, 5.5 s). The reason reports the first stale sensor in the fixed order pose, encoder, gyro, steering, then LiDAR; a negative or non-finite age reports `SampleTimeInvalid`.
 
 > **Note:** With `is_new_sweep == false`, `step()` reuses the map built by the last sweep. If no sweep has been mapped yet, `step()` returns `Fault` rather than planning on caller-initialized cells.
 
 ## No-goal mode
 
-A `goal` with a NaN component selects no-goal mode. `step()` skips the global planner and the plan cache, writes a straight-line guide ahead of the robot, and passes it to the local planner. The guide covers the farthest distance one TEB horizon can travel at `MAX_SPEED_MPS`, so the guide cost does not pull the robot back at the end of the horizon. The status remains `Valid` while all other checks pass.
+A `goal` with a NaN component selects no-goal mode. `step()` skips the global planner and the plan cache, writes a straight-line guide ahead of the robot, and passes it to the local planner. The guide covers the farthest distance one TEB horizon can travel at `MAX_SPEED_MPS`, so the guide cost does not pull the robot back at the end of the horizon. The status remains `Valid` while all other checks pass. No-goal mode never reports `GoalReached`, because there is no finite goal.
+
+A finite goal inside `GOAL_TOLERANCE_M` skips the global planner: TEB checks arrival before the guide and returns `GoalReached`. [FROM: user approval, current task]
 [FROM: user approval Q4, `src/core.cpp`]
 
 > **Assumption:** The host sets both goal components to NaN together. A goal with one NaN component is treated as no-goal, and a finite but unreachable goal still returns `NoPath` or `Fault` from the planner.

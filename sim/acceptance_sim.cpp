@@ -22,8 +22,8 @@
 // Pass criteria:
 //   1. every cycle returns Status::Valid;
 //   2. the goal is reached within the cycle cap, final pose within one cell;
-//   3. the physical distance to every obstacle stays at or above
-//      ROBOT_RADIUS_M + 0.05 m at every cycle;
+//   3. the physical distance from the 3-circle body to every obstacle stays at
+//      or above the circle radius + 0.05 m at every cycle;
 //   4. the TRACE hash is identical across -ffp-contract=on/off and -O0/-O2
 //      builds of the same commit. The hash covers the status and the cell of
 //      the pose on every cycle, so equality is stronger than the final-pose
@@ -54,8 +54,8 @@ using namespace core;
 namespace {
 
 constexpr double kDt = 0.1;         // s [FROM: user answer]
-constexpr real kGoalTol = 0.2F;     // m [FROM: user answer]
-constexpr real kClearanceMargin = 0.05F;  // m beyond robot radius
+constexpr real kGoalTol = static_cast<real>(GOAL_TOLERANCE_M);  // m [FROM: user approval]
+constexpr real kClearanceMargin = 0.05F;  // m beyond the footprint circle radius
                                             // [FROM: user answer]
 constexpr real kPi = 3.14159265358979323846F;
 constexpr int kBeams = 180;          // [FROM: user answer]
@@ -65,8 +65,8 @@ constexpr std::size_t kTebHorizon = 12;
 constexpr std::size_t kTebIterations = 100;
 constexpr real kDefaultWGuide = 0.3F;
 constexpr real kDefaultWObstacle = 10.0F;
-// TEB aims this far outside ROBOT_RADIUS_M. The hard safety gate stays at
-// ROBOT_RADIUS_M [FROM: user decision, current task]. 0.03 rather than 0.02:
+// TEB aims this far outside each footprint circle radius. The hard safety gate
+// stays at the circle radius [FROM: user decision, current task]. 0.03 rather than 0.02:
 // see the note in wall_sim.cpp; 0.02 left the box/rrt run 20.6 mm inside its
 // target, and 0.05 broke the wall A* run.
 constexpr real kTebPlanningMargin_m = 0.03F;
@@ -163,14 +163,27 @@ real distance_to_box(Point2D p, const Box& b) {
     return std::hypot(dx, dy);
 }
 
-// Physical clearance from the robot body to every obstacle, in m. Negative
-// means the body circle overlaps an obstacle.
-real obstacle_clearance(Point2D p, const Scenario& sc) {
+// Physical clearance from the 3-circle body to every obstacle, in m. Negative
+// means at least one footprint circle overlaps an obstacle. The circles are the
+// same covering TEB enforces [FROM: user approval, current task].
+real obstacle_clearance(const Pose2D& p, const Scenario& sc) {
+    const real radius = static_cast<real>(ROBOT_WIDTH_M) / real(2);
+    const real rear_centre =
+        -static_cast<real>(ROBOT_REAR_EXTENT_M) + radius;
+    const real front_centre = static_cast<real>(ROBOT_FRONT_EXTENT_M) - radius;
+    const real offsets[3] = {rear_centre,
+                             (rear_centre + front_centre) / real(2),
+                             front_centre};
+    const real c = std::cos(p.theta);
+    const real s = std::sin(p.theta);
     real best = std::numeric_limits<real>::infinity();
-    for (std::size_t i = 0; i < sc.box_count; ++i) {
-        best = std::min(best, distance_to_box(p, sc.boxes[i]));
+    for (const real offset : offsets) {
+        const Point2D centre{p.x + offset * c, p.y + offset * s};
+        for (std::size_t i = 0; i < sc.box_count; ++i) {
+            best = std::min(best, distance_to_box(centre, sc.boxes[i]));
+        }
     }
-    return best - static_cast<real>(ROBOT_RADIUS_M);
+    return best - radius;
 }
 
 // Slab test of one ray against one box. On a hit, t is the ray distance.
@@ -492,7 +505,7 @@ int run(const Scenario& sc, GlobalPlannerKind planner,
     for (int k = 0; k < sc.max_cycles; ++k) {
         const double t = static_cast<double>(k) * kDt;
         const real dist_goal = std::hypot(sc.goal.x - pose.x, sc.goal.y - pose.y);
-        const real clearance = obstacle_clearance(Point2D{pose.x, pose.y}, sc);
+        const real clearance = obstacle_clearance(pose, sc);
         min_clearance = std::min(min_clearance, clearance);
 
         if (clearance < kClearanceMargin) {

@@ -62,23 +62,69 @@ real wrap_angle(real a) {
     return w - kPi;
 }
 
+// The body as a 3-circle covering of the rectangular footprint. The circles
+// have radius ROBOT_WIDTH_M / 2 and centres on the base_link x axis at the
+// rear cap, the midpoint and the front cap [FROM: user approval, current task].
+constexpr std::size_t kFootprintCircles = 3;
+
+struct Footprint {
+    real radius;                    // m; one circle radius
+    real offset[kFootprintCircles]; // m; circle centres along base_link +x
+};
+
+// True when the three equal circles cover the body span
+// [-ROBOT_REAR_EXTENT_M, +ROBOT_FRONT_EXTENT_M]. The union covers the rectangle
+// when the span is at least one diameter and the circle spacing is at most one
+// diameter; both follow from front + rear >= width with the centres below.
+bool footprint_valid() {
+    const real width = static_cast<real>(ROBOT_WIDTH_M);
+    const real front = static_cast<real>(ROBOT_FRONT_EXTENT_M);
+    const real rear = static_cast<real>(ROBOT_REAR_EXTENT_M);
+    return std::isfinite(width) && width > real(0) &&
+           std::isfinite(front) && front > real(0) &&
+           std::isfinite(rear) && rear > real(0) &&
+           front + rear >= width;
+}
+
+Footprint make_footprint() {
+    const real r = static_cast<real>(ROBOT_WIDTH_M) / real(2);
+    const real rear_centre = -static_cast<real>(ROBOT_REAR_EXTENT_M) + r;
+    const real front_centre = static_cast<real>(ROBOT_FRONT_EXTENT_M) - r;
+    return Footprint{r,
+                     {rear_centre, (rear_centre + front_centre) / real(2),
+                      front_centre}};
+}
+
 // True when every placeholder used by this stage is replaced. A zero or NaN
 // placeholder is not a valid physical value. The steering limit must be below
-// pi/2, where tan() is finite.
+// pi/2, where tan() is finite. The speed policy must be self-consistent: the
+// deadband minimum cannot exceed the unknown-space cap, and the cap cannot
+// exceed the speed box [FROM: user approval, current task].
 bool placeholders_replaced() {
     const double max_steer = static_cast<double>(MAX_STEER_RAD);
     const double max_speed = static_cast<double>(MAX_SPEED_MPS);
+    const double min_speed = static_cast<double>(MIN_SPEED_MPS);
+    const double unknown_speed = static_cast<double>(UNKNOWN_SPEED_MPS);
     return WHEELBASE_M > 0.0 && max_steer > 0.0 &&
            max_steer < static_cast<double>(kPi) / 2.0 && max_speed > 0.0 &&
-           ROBOT_RADIUS_M > 0.0 && MAX_ACCEL_MPS2 > 0.0 &&
+           footprint_valid() && GOAL_TOLERANCE_M > 0.0F &&
+           min_speed > 0.0 && unknown_speed >= min_speed &&
+           unknown_speed <= max_speed && MAX_ACCEL_MPS2 > 0.0 &&
            MAX_STEER_RATE_RADPS > 0.0 && map::kCellResolution_m > real(0);
 }
 
 bool config_valid(const TebConfig& c) {
+    // A zero target is a valid stop request. Any nonzero target below the
+    // deadband minimum is not producible, so it is a configuration fault
+    // rather than a command the projection would silently round
+    // [FROM: user approval, current task].
+    const bool target_ok =
+        is_finite(c.target_speed) &&
+        std::fabs(c.target_speed) <= static_cast<real>(MAX_SPEED_MPS) &&
+        (c.target_speed == real(0) ||
+         std::fabs(c.target_speed) >= static_cast<real>(MIN_SPEED_MPS));
     return c.horizon_steps >= 1 && c.horizon_steps <= kMaxHorizonSteps &&
-           is_finite(c.step_dt) && c.step_dt > 0.0 &&
-           is_finite(c.target_speed) &&
-           std::fabs(c.target_speed) <= static_cast<real>(MAX_SPEED_MPS) &&
+           is_finite(c.step_dt) && c.step_dt > 0.0 && target_ok &&
            is_finite(c.step_size) && c.step_size > real(0) &&
            is_finite(c.fd_epsilon) && c.fd_epsilon > real(0) &&
            is_non_negative(c.w_guide) && is_non_negative(c.w_obstacle) &&
@@ -146,15 +192,16 @@ struct Problem {
     global_planner::PointView guide;
     map::GridMap costmap;
     TebConfig cfg;
-    const real* clearance_field;  // m; cell clearance at every cell centre
-    real clear_gate;              // m; ROBOT_RADIUS_M plus half a cell diagonal
+    Footprint body;               // 3-circle covering of the footprint
+    const real* clearance_field;  // m; Occupied clearance at every cell centre
+    real clear_gate;              // m; aimed radius plus half a cell diagonal
 };
 
-// True when the clearance field proves, without scanning, that the pose is at
-// least ROBOT_RADIUS_M from every blocked cell and from the grid border. The
-// field holds the clearance at the cell centre; a pose anywhere inside that
+// True when the clearance field proves, without scanning, that the point is at
+// least the aimed radius from every Occupied cell and from the grid border. The
+// field holds the clearance at the cell centre; a point anywhere inside that
 // cell is at most half a cell diagonal closer to any source, so the field
-// value minus half a diagonal bounds the pose clearance from below. Testing
+// value minus half a diagonal bounds the point clearance from below. Testing
 // `field >= radius + half diagonal` therefore proves `clearance(p) >= radius`
 // [FROM: Phase A approval, A3].
 bool field_proves_clear(const Problem& pr, Point2D p) {
@@ -170,6 +217,32 @@ bool field_proves_clear(const Problem& pr, Point2D p) {
         return false;
     }
     return pr.clearance_field[iy * g.width + ix] >= pr.clear_gate;
+}
+
+// Centre of one footprint circle for a pose. The offset is along base_link +x;
+// lateral offset is zero by construction [FROM: user approval, current task].
+Point2D circle_centre(const Pose2D& pose, real offset) {
+    return Point2D{pose.x + offset * std::cos(pose.theta),
+                   pose.y + offset * std::sin(pose.theta)};
+}
+
+// True when p lies in an Unknown cell. Unknown space is traversable at
+// UNKNOWN_SPEED_MPS; a cell lookup is exact and O(1). Points outside the grid
+// are not Unknown: the final collision gate rejects them through the border
+// term of map::clearance() [FROM: user approval, current task].
+bool unknown_cell(const Problem& pr, Point2D p) {
+    const map::GridMap& g = pr.costmap;
+    const real fx = std::floor((p.x - g.origin.x) / map::kCellResolution_m);
+    const real fy = std::floor((p.y - g.origin.y) / map::kCellResolution_m);
+    if (!(fx >= real(0)) || !(fy >= real(0))) {
+        return false;  // Also false for NaN.
+    }
+    const auto ix = static_cast<std::size_t>(fx);
+    const auto iy = static_cast<std::size_t>(fy);
+    if (ix >= g.width || iy >= g.height) {
+        return false;
+    }
+    return g.cells[iy * g.width + ix] == map::CellState::Unknown;
 }
 
 // Forward-simulates the bicycle model. x holds N speeds, then N steering angles.
@@ -190,27 +263,34 @@ void rollout(const Problem& pr, const real* x, Pose2D* poses) {
 
 real total_cost(const Problem& pr, const real* x, Pose2D* poses) {
     const std::size_t n = pr.cfg.horizon_steps;
-    // The optimizer aims one margin outside the physical radius, so a plan that
-    // converges slightly inside its target still clears ROBOT_RADIUS_M. The
-    // final gate in solve() is the physical check and stays at exactly
-    // ROBOT_RADIUS_M [FROM: user decision, current task].
-    const real radius =
-        static_cast<real>(ROBOT_RADIUS_M) + pr.cfg.planning_margin_m;
+    // Every footprint circle aims one margin outside its physical radius, so a
+    // plan that converges slightly inside its target still clears the body.
+    // The final gate in solve() is the physical check and stays at exactly the
+    // circle radius [FROM: user decision, current task].
+    const real aimed_radius = pr.body.radius + pr.cfg.planning_margin_m;
     rollout(pr, x, poses);
 
     real j = real(0);
     for (std::size_t k = 1; k <= n; ++k) {
         const Point2D p{poses[k].x, poses[k].y};
         j += pr.cfg.w_guide * distance_sq_to_guide(pr.guide, p);
-        // The field proves the pose clear of every blocked cell and the grid
-        // border, so the exact scan would return a zero violation. Skipping it
-        // changes no cost, only the number of cells scanned [A3].
-        real violation = real(0);
-        if (!field_proves_clear(pr, p)) {
-            violation =
-                std::max(real(0), radius - map::clearance(pr.costmap, p, radius));
+        // The 3-circle covering is the collision model. Each circle is tested
+        // independently, so a corner or a wall between circle centres cannot be
+        // missed [FROM: user approval, current task].
+        for (std::size_t c = 0; c < kFootprintCircles; ++c) {
+            const Point2D centre = circle_centre(poses[k], pr.body.offset[c]);
+            // The field proves the centre clear of every Occupied cell and the
+            // grid border, so the exact scan would return a zero violation.
+            // Skipping it changes no cost, only the number of cells scanned
+            // [A3].
+            real violation = real(0);
+            if (!field_proves_clear(pr, centre)) {
+                violation = std::max(
+                    real(0), aimed_radius -
+                                 map::clearance(pr.costmap, centre, aimed_radius));
+            }
+            j += pr.cfg.w_obstacle * violation * violation;
         }
-        j += pr.cfg.w_obstacle * violation * violation;
     }
     for (std::size_t k = 0; k < n; ++k) {
         const real v = x[k];
@@ -226,27 +306,36 @@ real total_cost(const Problem& pr, const real* x, Pose2D* poses) {
     return j;
 }
 
-// Projects x onto the limits, in order. Each speed is clamped to the speed box
-// and to the acceleration window around the previous speed. Each steering
-// angle is clamped to the steering box and to the rate window around the
-// previous angle. Both windows contain the previous value, so the clamp bounds
-// are ordered and the result is always feasible.
-void project(const Problem& pr, real* x) {
+// Projects x onto the limits, in order. Each speed is clamped to the speed
+// box, the acceleration window around the previous speed, the minimum-speed
+// deadband and the unknown-space cap. Each steering angle is clamped to the
+// steering box and to the rate window around the previous angle. Both windows
+// contain the previous value, so the clamp bounds are ordered and the result is
+// always feasible.
+//
+// The deadband maps any nonzero speed below MIN_SPEED_MPS to MIN_SPEED_MPS when
+// the acceleration window can reach it, otherwise to zero. The command set is
+// {0} union [MIN_SPEED_MPS, MAX_SPEED_MPS], so the car is never asked for a
+// speed in the stall band [FROM: floor-test measurement and user approval,
+// current task].
+//
+// The unknown cap lowers a speed whose step starts in, or ends in, an Unknown
+// cell. It decelerates inside the acceleration window; if the window cannot
+// reach the cap in one step, it commands the fastest allowed deceleration and
+// the next steps finish the job. The cap is therefore a best-effort physical
+// limit, not a reason to reject an otherwise safe plan.
+// `poses` is caller scratch (workspace.trajectory); project() overwrites it.
+void project(const Problem& pr, real* x, Pose2D* poses) {
     const std::size_t n = pr.cfg.horizon_steps;
     const real dt = static_cast<real>(pr.cfg.step_dt);
     const real v_max = static_cast<real>(MAX_SPEED_MPS);
+    const real v_min = static_cast<real>(MIN_SPEED_MPS);
+    const real v_unknown = static_cast<real>(UNKNOWN_SPEED_MPS);
     const real dv_max = static_cast<real>(MAX_ACCEL_MPS2) * dt;
     const real d_max = static_cast<real>(MAX_STEER_RAD);
     const real dd_max = static_cast<real>(MAX_STEER_RATE_RADPS) * dt;
 
-    real v_prev = pr.v0;
-    for (std::size_t k = 0; k < n; ++k) {
-        const real lo = std::max(-v_max, v_prev - dv_max);
-        const real hi = std::min(v_max, v_prev + dv_max);
-        x[k] = std::clamp(x[k], lo, hi);
-        v_prev = x[k];
-    }
-
+    // Steering is independent of the speed limits, so it is projected first.
     real d_prev = pr.delta0;
     for (std::size_t k = 0; k < n; ++k) {
         const real lo = std::max(-d_max, d_prev - dd_max);
@@ -254,10 +343,47 @@ void project(const Problem& pr, real* x) {
         x[n + k] = std::clamp(x[n + k], lo, hi);
         d_prev = x[n + k];
     }
+
+    poses[0] = pr.start;
+    real v_prev = pr.v0;
+    for (std::size_t k = 0; k < n; ++k) {
+        const real lo = std::max(-v_max, v_prev - dv_max);
+        const real hi = std::min(v_max, v_prev + dv_max);
+        real v = std::clamp(x[k], lo, hi);
+
+        const Pose2D start{poses[k].x, poses[k].y, poses[k].theta};
+        const auto next_pose = [&start, &x, n, k, dt](real speed) {
+            return Pose2D{
+                start.x + speed * std::cos(start.theta) * dt,
+                start.y + speed * std::sin(start.theta) * dt,
+                wrap_angle(start.theta + speed * std::tan(x[n + k]) /
+                                            static_cast<real>(WHEELBASE_M) * dt)};
+        };
+        Pose2D next = next_pose(v);
+        const bool unknown =
+            unknown_cell(pr, Point2D{start.x, start.y}) ||
+            unknown_cell(pr, Point2D{next.x, next.y});
+        if (unknown && v > v_unknown) {
+            v = std::max(v_unknown, lo);
+        } else if (unknown && v < -v_unknown) {
+            v = std::min(-v_unknown, hi);
+        }
+
+        if (v > real(0) && v < v_min) {
+            v = v_min <= hi ? v_min : real(0);
+        } else if (v < real(0) && v > -v_min) {
+            v = -v_min >= lo ? -v_min : real(0);
+        }
+
+        x[k] = v;
+        next = next_pose(v);
+        poses[k + 1] = next;
+        v_prev = v;
+    }
 }
 
-LocalPlan invalid_plan(Status status) {
-    return LocalPlan{kNaN, kNaN, PoseView{nullptr, 0}, status};
+LocalPlan invalid_plan(Status status, Reason reason) {
+    return LocalPlan{kNaN, kNaN, PoseView{nullptr, 0}, status, reason};
 }
 
 // Byte ranges [p, p + bytes) overlap. A range that wraps uintptr_t is treated
@@ -322,31 +448,48 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
                                  TebWorkspace& workspace) const {
     // Placeholders and configuration. Invalid input is a Fault, never a fallback.
     if (!placeholders_replaced() || !config_valid(config) || !grid_is_usable(costmap)) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::ConfigInvalid);
     }
 
     // Upstream status is propagated, so a stale or no-path input is not hidden.
     if (odometry.status != Status::Valid) {
-        return invalid_plan(odometry.status);
+        return invalid_plan(odometry.status, Reason::OdometryInvalid);
     }
+    const Pose2D& pose = snapshot.pose;
+    if (!is_finite(pose.x) || !is_finite(pose.y) || !is_finite(pose.theta)) {
+        return invalid_plan(Status::Fault, Reason::PoseInvalid);
+    }
+
+    // Arrival is a successful terminal state and is checked before the guide: a
+    // reached goal needs no route. A NaN goal is no-goal mode, never arrival
+    // [FROM: user approval, current task].
+    if (is_finite(snapshot.goal.x) && is_finite(snapshot.goal.y)) {
+        const real dx = snapshot.goal.x - pose.x;
+        const real dy = snapshot.goal.y - pose.y;
+        const real distance = std::sqrt(dx * dx + dy * dy);
+        if (is_finite(distance) &&
+            distance <= static_cast<real>(GOAL_TOLERANCE_M)) {
+            return LocalPlan{real(0), real(0), PoseView{nullptr, 0},
+                             Status::GoalReached, Reason::None};
+        }
+    }
+
     if (guide.status != Status::Valid) {
-        return invalid_plan(guide.status);
+        return invalid_plan(guide.status, guide.reason);
     }
     if (guide.waypoints.data == nullptr || guide.waypoints.count == 0) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::GuideInvalid);
     }
     for (std::size_t i = 0; i < guide.waypoints.count; ++i) {
         if (!is_finite(guide.waypoints.data[i].x) || !is_finite(guide.waypoints.data[i].y)) {
-            return invalid_plan(Status::Fault);
+            return invalid_plan(Status::Fault, Reason::GuideInvalid);
         }
     }
 
     // Initial state. The initial speed and steering must already lie inside
     // the limits, so the projection below is always feasible.
-    const Pose2D& pose = snapshot.pose;
-    if (!is_finite(pose.x) || !is_finite(pose.y) || !is_finite(pose.theta) ||
-        !is_finite(odometry.forward_speed) || !is_finite(snapshot.steering_angle)) {
-        return invalid_plan(Status::Fault);
+    if (!is_finite(odometry.forward_speed) || !is_finite(snapshot.steering_angle)) {
+        return invalid_plan(Status::Fault, Reason::PoseInvalid);
     }
     // The speed is reconstructed by the odometry stage from encoder RPM, so a
     // value that sat exactly at the limit can return one ULP above it. The
@@ -360,7 +503,7 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
         static_cast<real>(MAX_STEER_RAD) * (real(1) + kInputTolerance);
     if (std::fabs(odometry.forward_speed) > speed_limit ||
         std::fabs(snapshot.steering_angle) > steer_limit) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::StateInvalid);
     }
 
     // A guide shorter than the configured preview cannot fill the horizon.
@@ -373,12 +516,12 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     }
     const std::size_t n = effective.horizon_steps;
     if (n > (std::numeric_limits<std::size_t>::max() - 1) / 2) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::ConfigInvalid);
     }
     const std::size_t dim = 2 * n;
     const std::size_t poses = n + 1;
     if (!workspace_is_usable(workspace, dim, poses)) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::BufferInvalid);
     }
 
     // The field is built by the map manager when the composed grid changes, so
@@ -389,9 +532,10 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
         field.height != costmap.height ||
         field.origin.x != costmap.origin.x ||
         field.origin.y != costmap.origin.y) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::MapInvalid);
     }
 
+    const Footprint body = make_footprint();
     const real half_diag =
         real(0.5) * map::kCellResolution_m * std::sqrt(real(2));
     const Problem pr{pose,
@@ -400,35 +544,36 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
                      guide.waypoints,
                      costmap,
                      effective,
+                     body,
                      field.values,
-                     static_cast<real>(ROBOT_RADIUS_M) +
-                         effective.planning_margin_m + half_diag};
+                     body.radius + effective.planning_margin_m + half_diag};
 
     real* const x = workspace.x;
     real* const grad = workspace.grad;
     real* const probe = workspace.probe;
     real* const cand = workspace.cand;
+    Pose2D* const trial = workspace.trajectory;
 
     // Start from the current speed and steering held constant over the horizon.
     std::fill(x, x + n, odometry.forward_speed);
     std::fill(x + n, x + dim, snapshot.steering_angle);
-    project(pr, x);
+    project(pr, x, trial);
 
     // Fixed-iteration projected descent. The step is halved when a candidate
     // does not lower the cost.
-    real j = total_cost(pr, x, workspace.trajectory);
+    real j = total_cost(pr, x, trial);
     real eta = config.step_size;
     for (std::size_t it = 0; it < config.iterations; ++it) {
         for (std::size_t i = 0; i < dim; ++i) {
             std::copy(x, x + dim, probe);
             probe[i] += config.fd_epsilon;
-            grad[i] = (total_cost(pr, probe, workspace.trajectory) - j) / config.fd_epsilon;
+            grad[i] = (total_cost(pr, probe, trial) - j) / config.fd_epsilon;
         }
         for (std::size_t i = 0; i < dim; ++i) {
             cand[i] = x[i] - eta * grad[i];
         }
-        project(pr, cand);
-        const real jc = total_cost(pr, cand, workspace.trajectory);
+        project(pr, cand, trial);
+        const real jc = total_cost(pr, cand, trial);
         if (jc < j) {
             std::copy(cand, cand + dim, x);
             j = jc;
@@ -438,26 +583,26 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     }
 
     if (!is_finite(j)) {
-        return invalid_plan(Status::Fault);
+        return invalid_plan(Status::Fault, Reason::NumericalFault);
     }
 
-    // Final rollout. Every trajectory point must keep the robot radius clear
-    // of blocked cells, or no collision-free local plan was found. This is the
-    // hard safety boundary and uses ROBOT_RADIUS_M exactly, not the planning
-    // margin: the margin only biases the optimizer, it does not move the limit
-    // [FROM: user decision, current task].
-    rollout(pr, x, workspace.trajectory);
-    const real radius = static_cast<real>(ROBOT_RADIUS_M);
+    // Final rollout. Every footprint circle at every trajectory point must
+    // clear the physical circle radius, or no collision-free local plan was
+    // found. This is the hard safety boundary and uses the circle radius
+    // exactly, not the planning margin: the margin only biases the optimizer,
+    // it does not move the limit [FROM: user decision, current task].
+    rollout(pr, x, trial);
     for (std::size_t k = 1; k <= n; ++k) {
-        if (map::clearance(costmap,
-                           Point2D{workspace.trajectory[k].x,
-                                   workspace.trajectory[k].y},
-                           radius) < radius) {
-            return invalid_plan(Status::NoPath);
+        for (std::size_t c = 0; c < kFootprintCircles; ++c) {
+            const Point2D centre = circle_centre(trial[k], body.offset[c]);
+            if (map::clearance(costmap, centre, body.radius) < body.radius) {
+                return invalid_plan(Status::NoPath, Reason::LocalPlanBlocked);
+            }
         }
     }
 
-    return LocalPlan{x[0], x[n], PoseView{workspace.trajectory, n + 1}, Status::Valid};
+    return LocalPlan{x[0], x[n], PoseView{workspace.trajectory, n + 1},
+                     Status::Valid, Reason::None};
 }
 
 }  // namespace core::teb

@@ -44,6 +44,24 @@ The core uses the pose as given, in the map frame. The pose is treated as the re
 
 Sensor mount offsets (for example `LIDAR_MOUNT_X_M`) are measured from this origin. The LiDAR beams are placed with those offsets before ray marking. [FROM: src/map_manager.cpp]
 
+## Footprint covering
+
+The body rectangle spans `[-ROBOT_REAR_EXTENT_M, +ROBOT_FRONT_EXTENT_M]` along
+`base_link` +x, with half-width `ROBOT_WIDTH_M / 2`. TEB approximates it with
+three equal circles of radius `ROBOT_WIDTH_M / 2`, centred on the longitudinal
+axis at `-ROBOT_REAR_EXTENT_M + r`, the midpoint, and
+`ROBOT_FRONT_EXTENT_M - r`. The circles span the body length and the full width
+on the centreline; the rectangle's corners lie outside them, the usual 3-circle
+approximation [ASSUMED: corner coverage is not required]. Collision is checked
+for every circle. The global guide uses the inscribed half-width instead, so it
+stays topological. [FROM: user approval, current task]
+
+The 0.05 m inflation layer (`INFLATION_RADIUS_M`, `PH-0007`) provides the buffer
+that covers the corners: `build_inflation()` marks every cell within that radius
+of an occupied cell as `Occupied`, so planning and TEB see the inflated boundary
+rather than the raw obstacle edge [FROM: src/map_manager.cpp]. This is why the
+corner approximation is acceptable at the approved dimensions.
+
 ## How the local planner avoids impossible turns
 
 The TEB stage never accepts a steering command outside the physical limits. It enforces this in three places:
@@ -54,6 +72,9 @@ The TEB stage never accepts a steering command outside the physical limits. It e
 
 Because every candidate is projected onto these limits before its cost is computed, the optimizer only searches over feasible steering histories. [FROM: src/teb_local_planner.cpp, `project()`]
 
-The speed is limited in the same way: `|v| ≤ MAX_SPEED_MPS`, and the speed change per step is limited by `MAX_ACCEL_MPS2 * dt`.
+The speed is limited in the same way: `|v| ≤ MAX_SPEED_MPS`, and the speed change per step is limited by `MAX_ACCEL_MPS2 * dt`. Two further policies apply [FROM: user approval, current task]:
+
+- **Minimum-speed deadband.** The command set is `{0} ∪ [MIN_SPEED_MPS, MAX_SPEED_MPS]`. A nonzero speed below `MIN_SPEED_MPS` is raised to the minimum when the acceleration window allows it, otherwise set to zero. The drive stalls near 0.07 m/s, so a command in the gap is not usable.
+- **Unknown-space cap.** A step that starts in or enters an `Unknown` cell is limited to `UNKNOWN_SPEED_MPS`. If the acceleration window cannot reach the cap in one step, the projection commands the fastest allowed deceleration and the following steps finish it. The cap never overrides the acceleration limit.
 
 > **Assumption:** The model has no slip, tire force, or actuator delay. Real motion can differ from the model at high speed or on low-friction surfaces. [ASSUMED: AGENTS.md states no dynamics.]

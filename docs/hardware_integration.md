@@ -178,15 +178,17 @@ Neither is a measured speedup, and neither alone proves the budget.
 
 ### Measured TEB cost, host x86-64
 
-> **Note:** The TEB timing measurements in this section were recorded at
-> `ROBOT_RADIUS_M = 0.30 m`. The current configuration uses `0.15 m`, which alters
-> the number of clearance checks and may slightly change the timing profile.
+> **Note:** The TEB timing measurements in this section were recorded with the
+> former single 0.15 m radius. The current configuration uses the 3-circle
+> footprint, which evaluates three obstacle centres per pose instead of one,
+> so the current TEB cost is higher. The algorithmic conclusions still hold;
+> the absolute host numbers are historical.
 
 The obstacle term was the bottleneck: 12 cost evaluations per iteration, each
 scanning roughly 200 cells per pose. The map manager now owns an exact Euclidean
 clearance distance field (Felzenszwalb–Huttenlocher) and rebuilds it when the
 composed grid changes; TEB reads it and calls `map::clearance()` only where the
-field cannot prove the pose is already clear of the robot radius. The guide term
+field cannot prove the pose is already clear of the aimed circle radius. The guide term
 works in squared distances and skips segments by bounding box.
 
 Mean `step()` over the wall run, median of three runs on the same machine:
@@ -305,19 +307,24 @@ Two limits are worth stating plainly:
 - A consumer that passes `-ffp-contract=fast` after linking still overrides it,
   because the last flag wins.
 
-At `ROBOT_RADIUS_M = 0.30 m` the wall scenario moved with the mode: A* 493 → 450
-cycles, and D*-Lite went from success at 492 cycles to out of cycles at 800
-[FROM: Phase B measurement, Task 5]. At the current 0.15 m radius the pinned
-command gives A* 500 cycles, D*-Lite 479 cycles (goal reached) and RRT out of
-cycles at 800 [FROM: Phase B measurement, current task]. The wall is not the
-acceptance test; five of six acceptance runs pass in the pinned mode.
+With the former 0.30 m radius the wall scenario moved with the mode: A* 493 →
+450 cycles, and D*-Lite went from success at 492 cycles to out of cycles at 800
+[FROM: Phase B measurement, Task 5]. With the 3-circle footprint and the pinned
+command, A* reaches the goal in 513 cycles, RRT in 399, and D*-Lite exhausts the
+800-cycle cap (final 7.683037281, 6.665812016) [FROM: Phase B measurement,
+current task]. The wall is not the acceptance test; all six nominal acceptance
+runs pass in the pinned mode.
 
 > **Resolved — box / RRT under `-ffp-contract=off`.** With contraction off the
 > RRT tree differs, the guide rounds the block more tightly, and TEB's final
 > rollout gate used to return `NoPath` at cycle 303. Measured at the gate, the
-> accepted trajectory was **1.03 mm** inside `ROBOT_RADIUS_M` — about 30 000
-> times one ULP. That is an optimizer limit, not a rounding comparison, so no
-> tolerance could be sized to absorb it.
+> accepted trajectory was **1.03 mm** inside the old 0.15 m `ROBOT_RADIUS_M`
+> circle — about 30 000 times one ULP. That is an optimizer limit, not a
+> rounding comparison, so no tolerance could be sized to absorb it. The
+> floor-feedback overhaul later replaced that circle with the 3-circle
+> footprint and the guide with the inscribed half-width; the nominal
+> `box/rrt` run now passes in 469 cycles with hash `BFA9C2CF` [FROM: Phase B
+> measurement, current task].
 >
 > The cause is that the descent is **iteration-limited**: a probe at the failing
 > cycle showed all 100 iterations accepted, with the cost still falling when the
@@ -325,14 +332,14 @@ acceptance test; five of six acceptance runs pass in the pinned mode.
 > clearance it is asked for, and stops a fraction of a millimetre short.
 >
 > `TebConfig::planning_margin_m` now makes the optimizer aim
-> `ROBOT_RADIUS_M + margin` while the final gate still enforces
-> `ROBOT_RADIUS_M` exactly. The margin is **0.03 m**: 0.02 was still short by
-> 20.6 mm and left the `box/rrt` failure in place; 0.05 fixed it but made the
-> wall A* run miss the goal inside 800 cycles. The hard safety boundary is
-> unchanged — the margin only biases the cost, it never moves the limit.
+> `circle_radius + margin` while the final gate still enforces the circle
+> radius exactly. The margin is **0.03 m**: 0.02 was still short by 20.6 mm and
+> left the `box/rrt` failure in place; 0.05 fixed it but made the wall A* run
+> miss the goal inside 800 cycles. The hard safety boundary is unchanged — the
+> margin only biases the cost, it never moves the limit.
 
 Source-level changes made in this task to remove the fatal-at-one-ULP
-comparisons, none of which widens `ROBOT_RADIUS_M`:
+comparisons, none of which widens the physical boundary:
 
 - D*-Lite's final consistency test is relative (`1e-5`) instead of exact
   equality. The search loop and path extraction stay exact, because a tolerant
@@ -479,7 +486,9 @@ against your encoder convention.]
 - NaN in either goal component → no-goal reactive mode.
 - Consume `v_cmd` (m/s) and `delta_cmd` (rad, positive left) directly; do not
   invert `next_pose`.
-- Any status other than `Valid` means all three numeric outputs are NaN.
+- `GoalReached` reports the current pose and exactly zero commands; stop the goal.
+- Any other status than `Valid` or `GoalReached` means all three numeric outputs
+  are NaN.
 
 ### Buffers and configuration
 
@@ -487,6 +496,6 @@ against your encoder convention.]
   storage alive for the lifetime of `Core`, and do not alias the four grids or
   the TEB arrays.
 - The four grids must share `origin`, `width` and `height`.
-- The 18 physical values are compiled in; override them only through a
+- The 23 physical values are compiled in; override them only through a
   reviewed build. `initialize()` returns `Fault` if an override is outside its
   valid range, and `step()` refuses to run before a `Valid` `initialize()`.

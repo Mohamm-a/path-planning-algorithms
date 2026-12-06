@@ -4,7 +4,8 @@
 // Scenario [FROM: user answer, Phase B]:
 //   start (1.0, 1.0, 0.0), goal (8.0, 8.0), goal tolerance 0.2 m,
 //   wall segment (5.0, 2.0) -> (5.0, 8.0), 180 beams over -1.57..1.57 rad,
-//   cycle dt 0.1 s, max 500 cycles, wall clearance 0.05 m beyond robot radius.
+//   cycle dt 0.1 s, max 800 cycles, wall clearance 0.05 m beyond every
+//   footprint circle radius.
 //
 // Plant model [ASSUMED: the robot tracks next_pose exactly each cycle; no
 // actuator or sensor noise]. Sensor values are derived from the applied motion
@@ -71,7 +72,8 @@ constexpr real kDefaultSpeed_mps = 0.3F;
 // [FROM: user decision, final run].
 constexpr real kDefaultWGuide = 0.3F;
 constexpr real kDefaultWObstacle = 10.0F;  // [ASSUMED: prior make_teb_config value]
-constexpr real kClearanceMargin = 0.05F;  // m beyond robot radius [FROM: user answer]
+constexpr real kClearanceMargin = 0.05F;  // m beyond the footprint radius
+                                          // [FROM: user answer]
 // RRT runtime values approved for the wall harness [FROM: user approval,
 // Part 2 Phase A]. They are tunables, not physical placeholders.
 // 1000 nodes: nearest-neighbour search is O(n^2), so 4000 cost the wall run's
@@ -92,9 +94,10 @@ constexpr real kPi = 3.14159265358979323846F;
 // [FROM: Phase B trace, D*-Lite corner failure at horizon 10].
 constexpr std::size_t kTebHorizon = 12;
 constexpr std::size_t kDefaultTebIterations = 100;
-// TEB aims this far outside ROBOT_RADIUS_M so its own tracking error cannot put
-// the accepted plan inside the physical radius. The hard safety gate is
-// unchanged and stays at ROBOT_RADIUS_M [FROM: user decision, current task].
+// TEB aims this far outside each footprint circle radius so its own tracking
+// error cannot put the accepted plan inside the physical circle. The hard
+// safety gate is unchanged and stays at the circle radius [FROM: user decision,
+// current task].
 //
 // 0.03 m rather than 0.02: the descent is iteration-limited (100 accepted steps
 // with the cost still falling), and at 0.02 it still landed 20.6 mm inside its
@@ -477,8 +480,24 @@ int main(int argc, char** argv) {
     for (int k = 0; k < kMaxCycles; ++k) {
         const double t = static_cast<double>(k) * kDt;
         const real dist_goal = std::hypot(kGoal.x - pose.x, kGoal.y - pose.y);
-        const real clearance =
-            dist_to_wall(pose.x, pose.y) - static_cast<real>(ROBOT_RADIUS_M);
+        // The body is the 3-circle covering TEB enforces [FROM: user approval,
+        // current task].
+        const real body_radius = static_cast<real>(ROBOT_WIDTH_M) / real(2);
+        const real rear_centre =
+            -static_cast<real>(ROBOT_REAR_EXTENT_M) + body_radius;
+        const real front_centre =
+            static_cast<real>(ROBOT_FRONT_EXTENT_M) - body_radius;
+        const real offsets[3] = {rear_centre,
+                                 (rear_centre + front_centre) / real(2),
+                                 front_centre};
+        real nearest_wall = std::numeric_limits<real>::infinity();
+        for (const real offset : offsets) {
+            nearest_wall = std::min(
+                nearest_wall,
+                dist_to_wall(pose.x + offset * std::cos(pose.theta),
+                             pose.y + offset * std::sin(pose.theta)));
+        }
+        const real clearance = nearest_wall - body_radius;
 
         if (clearance < kClearanceMargin) {
             std::printf("RESULT FAIL wall clearance at cycle %d pose %.9f %.9f %.9f\n", k,

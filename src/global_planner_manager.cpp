@@ -2,10 +2,15 @@
 // core/stages/global_planner_manager.hpp.
 //
 // A*, D*-Lite and RRT share one clearance definition: every search and every
-// smoothed segment uses map::clearance() with exactly ROBOT_RADIUS_M (plus the
-// optional smoothing margin). TEB uses the same map::clearance() function, so
-// the guide and the local planner agree on the physical boundary
-// [FROM: user approval, clearance unification].
+// smoothed segment uses map::clearance() with exactly the inscribed guide
+// radius ROBOT_WIDTH_M / 2 (plus the optional smoothing margin). TEB uses the
+// same map::clearance() function but enforces the full 3-circle footprint, so
+// the guide stays topological while the local planner owns the physical body
+// [FROM: user approval, current task].
+//
+// Unknown cells are traversable by all three planners (optimistic unknown
+// planning). Occupied start or goal is a planning outcome: NoPath with a
+// specific Reason, not a Fault [FROM: user approval, current task].
 //
 // No allocation, no clock reads, no hidden state. A* and RRT are stateless
 // between calls; D*-Lite keeps its persistent arrays in the caller-owned
@@ -26,6 +31,14 @@ namespace {
 using map::CellState;
 
 constexpr std::size_t kNoCell = std::numeric_limits<std::size_t>::max();
+
+// Inscribed guide radius: half the body width. The guide must fit through any
+// gap the body can pass, so it uses the narrowest cross-section; TEB then
+// checks the full 3-circle footprint along the guide [FROM: user approval,
+// current task].
+real guide_radius() {
+    return static_cast<real>(ROBOT_WIDTH_M) / real(2);
+}
 
 // Numerical tolerances for decision boundaries [FROM: Phase A approval,
 // C1-C3]. They bound binary32 rounding, not geometry: 1e-5 is roughly 80 ULP
@@ -48,7 +61,7 @@ bool cost_equal(real a, real b) {
     return std::fabs(a - b) <= kCostTolerance * scale;
 }
 
-// Inside the robot radius only when clearly inside it, not one ULP in.
+// Inside the guide radius only when clearly inside it, not one ULP in.
 bool inside_radius(real clearance, real radius) {
     return clearance < radius - kClearanceTolerance;
 }
@@ -58,7 +71,7 @@ bool inside_radius(real clearance, real radius) {
 constexpr real kDiagonalCost = real(1.4142135623730951);
 
 // D*-Lite-only path shaping: prefer cells with extra wall clearance without
-// changing the physical ROBOT_RADIUS_M check. The 0.45 m target widens the
+// changing the physical guide-radius check. The 0.45 m target widens the
 // D*-Lite path around the wall corner; it is a soft preference, not a collision
 // boundary, and does not reject a path that still satisfies the strict 0.30 m
 // check [FROM: hardware feedback and user approval, current task].
@@ -209,10 +222,10 @@ bool segment_cap_cells(real& cap_cells) {
 }
 
 // Every cell along the Bresenham line must have at least `radius` clearance.
-// This replaces the old fixed-cell disk: the boundary is exactly the physical
-// ROBOT_RADIUS_M, measured by the same map::clearance() function TEB uses.
-// The Bresenham walk preserves the existing line-of-sight behaviour
-// [FROM: user approval, clearance unification].
+// The boundary is exactly the inscribed guide radius, measured by the same
+// map::clearance() function TEB uses. The Bresenham walk preserves the existing
+// line-of-sight behaviour [FROM: user approval, clearance unification; guide
+// radius FROM: user approval, current task].
 bool line_is_clear(const map::GridMap& grid, std::size_t from,
                    std::size_t to, real radius, real* cache) {
     if (!std::isfinite(radius) || radius < real(0)) {
@@ -813,44 +826,41 @@ real point_distance_sq(Point2D a, Point2D b) {
 class AStarPlanner final : public IGlobalPlanner {
 public:
     GlobalGuide plan(Point2D start, Point2D goal, map::GridMap map,
+                     std::uint64_t map_generation,
                      const GlobalPlannerConfig& config,
                      PlannerWorkspace& ws, WaypointBuffer& out) const override {
         const PointView none{nullptr, 0};
-        const GlobalGuide fault{Status::Fault, none};
-        const GlobalGuide no_path{Status::NoPath, none};
-        const GlobalGuide timeout{Status::PlannerTimeout, none};
 
         // Refuse to run without a valid resolution or grid. PH-0008 is
         // unreplaced until initialize() passes.
         if (!std::isfinite(map::kCellResolution_m) ||
             !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         if (config.max_expansions == 0) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
-        const real robot_radius = ROBOT_RADIUS_M;
+        const real robot_radius = guide_radius();
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
         if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
             !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         // Smoothed segment cap (PH-0022).
         real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const std::size_t w = map.width;
         const std::size_t h = map.height;
         const std::size_t cell_count = w * h;
         if (!workspace_is_usable(ws, cell_count)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
-        clear_clearance_caches(ws, cell_count);
 
         std::size_t sx = 0;
         std::size_t sy = 0;
@@ -858,36 +868,55 @@ public:
         std::size_t gy = 0;
         if (!point_to_cell(map, start, sx, sy) ||
             !point_to_cell(map, goal, gx, gy)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const std::size_t start_cell = sy * w + sx;
         const std::size_t goal_cell = gy * w + gx;
-        if (map.cells[start_cell] == CellState::Occupied ||
-            map.cells[goal_cell] == CellState::Occupied) {
-            return fault;
+        // Occupied endpoints are a planning outcome, not malformed input.
+        // Unknown endpoints are traversable optimistically.
+        if (map.cells[start_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::StartOccupied, none};
         }
-        // Unknown cells are not traversable [FROM: Phase A decision].
-        if (map.cells[start_cell] == CellState::Unknown ||
-            map.cells[goal_cell] == CellState::Unknown) {
-            return no_path;
+        if (map.cells[goal_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
         }
-        // The physical start and goal must have the same clearance TEB uses.
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
-            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
-            return no_path;
+        // The physical start and goal must clear the guide radius TEB uses for
+        // its own start state.
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
         }
-
-        for (std::size_t i = 0; i < cell_count; ++i) {
-            ws.g_cost[i] = std::numeric_limits<real>::infinity();
-            ws.parent[i] = kNoCell;
-            ws.closed[i] = false;
-            ws.heap_slot[i] = kNoCell;
+        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
-        Search s{map, ws, goal_cell, 0};
-        ws.g_cost[start_cell] = real(0);
-        push(s, start_cell);
+        // Resume a suspended search only when the key is unchanged. A moved
+        // start, a new goal or a changed map restarts from scratch, because
+        // g-costs are rooted at the start and the clearance caches describe the
+        // old map [FROM: user approval, current task].
+        AStarState& st = ws.astar;
+        const bool same_search = st.running &&
+                                 st.start_cell == start_cell &&
+                                 st.goal_cell == goal_cell &&
+                                 st.map_generation == map_generation;
+        if (!same_search) {
+            clear_clearance_caches(ws, cell_count);
+            for (std::size_t i = 0; i < cell_count; ++i) {
+                ws.g_cost[i] = std::numeric_limits<real>::infinity();
+                ws.parent[i] = kNoCell;
+                ws.closed[i] = false;
+                ws.heap_slot[i] = kNoCell;
+            }
+            st.start_cell = start_cell;
+            st.goal_cell = goal_cell;
+            st.map_generation = map_generation;
+            Search init{map, ws, goal_cell, 0};
+            ws.g_cost[start_cell] = real(0);
+            push(init, start_cell);
+            st.heap_size = init.heap_size;
+            st.running = true;
+        }
 
+        Search s{map, ws, goal_cell, st.heap_size};
         std::size_t expansions = 0;
         bool found = false;
         while (s.heap_size > 0) {
@@ -897,7 +926,12 @@ public:
                 break;
             }
             if (expansions == config.max_expansions) {
-                return timeout;
+                // Keep the open list and the cost field. The next call with the
+                // same key continues; the core keeps the previous guide while
+                // this search resumes [FROM: user approval, current task].
+                st.heap_size = s.heap_size;
+                return GlobalGuide{Status::PlannerTimeout,
+                                   Reason::PlannerBudgetExhausted, none};
             }
             ++expansions;
             ws.closed[cur] = true;
@@ -940,8 +974,10 @@ public:
                 }
             }
         }
+        st.running = false;
+        st.heap_size = s.heap_size;
         if (!found) {
-            return no_path;
+            return GlobalGuide{Status::NoPath, Reason::NoPath, none};
         }
 
         std::size_t count = 1;
@@ -949,7 +985,7 @@ public:
             ++count;
         }
         if (out.data == nullptr || count > out.capacity) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
         }
 
         // Copy the parent chain into ws.heap, start first. The open list is
@@ -972,45 +1008,46 @@ public:
             const std::size_t cell = ws.heap[i];
             out.data[i] = cell_centre(map, cell % w, cell / w);
         }
-        return GlobalGuide{Status::Valid, PointView{out.data, kept}};
+        return GlobalGuide{Status::Valid, Reason::None,
+                           PointView{out.data, kept}};
     }
 };
 
 class DStarLitePlanner final : public IGlobalPlanner {
 public:
     GlobalGuide plan(Point2D start, Point2D goal, map::GridMap map,
+                     std::uint64_t map_generation,
                      const GlobalPlannerConfig& config,
                      PlannerWorkspace& ws, WaypointBuffer& out) const override {
+        (void)map_generation;  // D*-Lite diffs the map snapshot itself.
         const PointView none{nullptr, 0};
-        const GlobalGuide fault{Status::Fault, none};
-        const GlobalGuide no_path{Status::NoPath, none};
 
         if (!std::isfinite(map::kCellResolution_m) ||
             !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         if (config.max_expansions == 0) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
-        const real robot_radius = ROBOT_RADIUS_M;
+        const real robot_radius = guide_radius();
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
         if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
             !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
 
         const std::size_t w = map.width;
         const std::size_t cell_count = map.width * map.height;
         if (!dstar_workspace_is_usable(ws, cell_count)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         clear_clearance_caches(ws, cell_count);
 
@@ -1020,21 +1057,23 @@ public:
         std::size_t gy = 0;
         if (!point_to_cell(map, start, sx, sy) ||
             !point_to_cell(map, goal, gx, gy)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const std::size_t start_cell = sy * w + sx;
         const std::size_t goal_cell = gy * w + gx;
-        if (map.cells[start_cell] == CellState::Occupied ||
-            map.cells[goal_cell] == CellState::Occupied) {
-            return fault;
+        // Occupied endpoints are a planning outcome, not malformed input.
+        // Unknown endpoints are traversable optimistically.
+        if (map.cells[start_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::StartOccupied, none};
         }
-        if (map.cells[start_cell] == CellState::Unknown ||
-            map.cells[goal_cell] == CellState::Unknown) {
-            return no_path;
+        if (map.cells[goal_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
         }
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
-            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
-            return no_path;
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
+        }
+        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
         DStarWorkspace& d = ws.dstar;
@@ -1056,44 +1095,58 @@ public:
             }
         }
 
-        // A map update can invalidate the current start or goal cell.
-        if (map.cells[start_cell] != CellState::Free ||
-            map.cells[goal_cell] != CellState::Free) {
-            return no_path;
+        // A map update can invalidate the current start or goal cell. Unknown
+        // is traversable, so only Occupied blocks the search.
+        if (map.cells[start_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::StartOccupied, none};
         }
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
-            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
-            return no_path;
+        if (map.cells[goal_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
+        }
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
+        }
+        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
         const Status search = dstar_compute_shortest_path(
             map, d, config.max_expansions, robot_radius, ws.clearance_robot);
         if (search != Status::Valid) {
-            return GlobalGuide{search, none};
+            const Reason reason = search == Status::PlannerTimeout
+                                      ? Reason::PlannerBudgetExhausted
+                                      : search == Status::NoPath
+                                            ? Reason::NoPath
+                                            : Reason::ConfigInvalid;
+            return GlobalGuide{search, reason, none};
         }
         std::size_t kept = 0;
         const Status extracted =
             dstar_extract(map, d, ws, out, robot_radius, smooth_radius,
                           max_segment_cells, kept);
         if (extracted != Status::Valid) {
-            return GlobalGuide{extracted, none};
+            return GlobalGuide{extracted,
+                               extracted == Status::NoPath ? Reason::NoPath
+                                                           : Reason::BufferInvalid,
+                               none};
         }
-        return GlobalGuide{Status::Valid, PointView{out.data, kept}};
+        return GlobalGuide{Status::Valid, Reason::None,
+                           PointView{out.data, kept}};
     }
 };
 
 class RrtPlanner final : public IGlobalPlanner {
 public:
     GlobalGuide plan(Point2D start, Point2D goal, map::GridMap map,
+                     std::uint64_t map_generation,
                      const GlobalPlannerConfig& config,
                      PlannerWorkspace& ws, WaypointBuffer& out) const override {
+        (void)map_generation;  // RRT rebuilds its tree on every call.
         const PointView none{nullptr, 0};
-        const GlobalGuide fault{Status::Fault, none};
-        const GlobalGuide no_path{Status::NoPath, none};
 
         if (!std::isfinite(map::kCellResolution_m) ||
             !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         if (config.max_nodes == 0 || !std::isfinite(config.rrt_step_size) ||
             !(config.rrt_step_size > real(0)) ||
@@ -1102,25 +1155,25 @@ public:
             !std::isfinite(config.rrt_goal_bias) ||
             config.rrt_goal_bias < real(0) || config.rrt_goal_bias > real(1) ||
             config.rrt_seed == 0) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
-        const real robot_radius = ROBOT_RADIUS_M;
+        const real robot_radius = guide_radius();
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
         if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
             !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         if (!rrt_workspace_is_usable(ws, config.max_nodes,
                                      map.width * map.height)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         clear_clearance_caches(ws, map.width * map.height);
 
@@ -1130,22 +1183,24 @@ public:
         std::size_t gy = 0;
         if (!point_to_cell(map, start, sx, sy) ||
             !point_to_cell(map, goal, gx, gy)) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
         }
         const std::size_t w = map.width;
         const std::size_t start_cell = sy * w + sx;
         const std::size_t goal_cell = gy * w + gx;
-        if (map.cells[start_cell] == CellState::Occupied ||
-            map.cells[goal_cell] == CellState::Occupied) {
-            return fault;
+        // Occupied endpoints are a planning outcome, not malformed input.
+        // Unknown endpoints are traversable optimistically.
+        if (map.cells[start_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::StartOccupied, none};
         }
-        if (map.cells[start_cell] == CellState::Unknown ||
-            map.cells[goal_cell] == CellState::Unknown) {
-            return no_path;
+        if (map.cells[goal_cell] == CellState::Occupied) {
+            return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
         }
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius) ||
-            inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
-            return no_path;
+        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
+        }
+        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+            return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
         // A straight start-to-goal segment is the shortest possible guide.
@@ -1153,11 +1208,12 @@ public:
         if (line_is_clear(map, start_cell, goal_cell, robot_radius,
                           ws.clearance_robot)) {
             if (out.data == nullptr || out.capacity < 2) {
-                return fault;
+                return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
             }
             out.data[0] = start;
             out.data[1] = goal;
-            return GlobalGuide{Status::Valid, PointView{out.data, 2}};
+            return GlobalGuide{Status::Valid, Reason::None,
+                               PointView{out.data, 2}};
         }
 
         RrtWorkspace& rrt = ws.rrt;
@@ -1257,7 +1313,10 @@ public:
         }
 
         if (goal_index == kNoCell) {
-            return GlobalGuide{Status::PlannerTimeout, none};
+            // max_nodes is the work budget; exhausting it is a timeout, and the
+            // core keeps the previous guide while the next call retries.
+            return GlobalGuide{Status::PlannerTimeout,
+                               Reason::PlannerBudgetExhausted, none};
         }
 
         // Add the exact goal when the final edge is clear; otherwise the
@@ -1281,7 +1340,7 @@ public:
         for (std::size_t cur = goal_index; cur != kNoCell;
              cur = rrt.parents[cur]) {
             if (path_count >= rrt.capacity) {
-                return fault;
+                return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
             }
             rrt.path[path_count++] = cur;
             if (cur == 0) {
@@ -1289,11 +1348,11 @@ public:
             }
         }
         if (path_count == 0) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
         }
 
         if (path_count > ws.capacity) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
         }
 
         // Greedy line-of-sight pull from the goal back toward the root. The
@@ -1309,7 +1368,7 @@ public:
             std::size_t ax = 0;
             std::size_t ay = 0;
             if (!point_to_cell(map, anchor_point, ax, ay)) {
-                return fault;
+                return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
             }
             const std::size_t anchor_cell = ay * w + ax;
             for (std::size_t j = path_count - 1; j > anchor; --j) {
@@ -1326,7 +1385,7 @@ public:
                 }
             }
             if (kept_count >= ws.capacity) {
-                return fault;
+                return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
             }
             ws.heap[kept_count++] = rrt.path[next];
             anchor = next;
@@ -1346,19 +1405,19 @@ public:
             std::size_t ix = 0;
             std::size_t iy = 0;
             if (!point_to_cell(map, p, ix, iy)) {
-                return fault;
+                return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
             }
             const std::size_t cell = iy * w + ix;
             if (cell_count == 0 || ws.heap[cell_count - 1] != cell) {
                 if (cell_count >= ws.capacity) {
-                    return fault;
+                    return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
                 }
                 ws.heap[cell_count++] = cell;
             }
         }
         if (cell_count == 0 || out.data == nullptr ||
             cell_count > out.capacity) {
-            return fault;
+            return GlobalGuide{Status::Fault, Reason::BufferInvalid, none};
         }
 
         const std::size_t kept = smooth_chain(
@@ -1368,7 +1427,8 @@ public:
             const std::size_t cell = ws.heap[i];
             out.data[i] = cell_centre(map, cell % w, cell / w);
         }
-        return GlobalGuide{Status::Valid, PointView{out.data, kept}};
+        return GlobalGuide{Status::Valid, Reason::None,
+                           PointView{out.data, kept}};
     }
 };
 
@@ -1376,9 +1436,11 @@ public:
 // failure rather than a silent switch to another planner.
 class UnimplementedPlanner final : public IGlobalPlanner {
 public:
-    GlobalGuide plan(Point2D, Point2D, map::GridMap, const GlobalPlannerConfig&,
-                     PlannerWorkspace&, WaypointBuffer&) const override {
-        return GlobalGuide{Status::Fault, PointView{nullptr, 0}};
+    GlobalGuide plan(Point2D, Point2D, map::GridMap, std::uint64_t,
+                     const GlobalPlannerConfig&, PlannerWorkspace&,
+                     WaypointBuffer&) const override {
+        return GlobalGuide{Status::Fault, Reason::ConfigInvalid,
+                           PointView{nullptr, 0}};
     }
 };
 

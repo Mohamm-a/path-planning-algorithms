@@ -19,7 +19,7 @@ The scenario uses these named constants. The values are not written here.
 | `kDt` | Cycle period, which must equal the core's `dt`. |
 | `kBeams`, `kAlphaMin`, `kAlphaMax` | Number of LiDAR beams and their angular span. |
 | `kGoalTol` | Distance to the goal that counts as reached. |
-| `kClearanceMargin` | Required clearance beyond `ROBOT_RADIUS_M`. |
+| `kClearanceMargin` | Required clearance beyond each footprint circle radius (`ROBOT_WIDTH_M / 2`). |
 | `kMaxCycles` | Upper bound on control cycles. |
 
 The grid size is derived from `MAP_RESOLUTION_M`, so the goal and margin stay inside the map at any resolution. [FROM: sim/wall_sim.cpp]
@@ -66,12 +66,18 @@ The run ends with one of these results, checked in this order each cycle:
 
 | Result | Condition | Exit |
 |---|---|---|
-| `RESULT FAIL wall clearance` | Distance to the wall minus `ROBOT_RADIUS_M` is below `kClearanceMargin`. | Non-zero |
+| `RESULT FAIL wall clearance` | The nearest of the three footprint circles is closer to the wall than its radius plus `kClearanceMargin`. | Non-zero |
 | `RESULT SUCCESS` | Distance to the goal is at most `kGoalTol`. | Zero |
 | `RESULT FAIL status` | The core returns a status other than `Valid`. | Non-zero |
 | `RESULT FAIL max cycles` | `kMaxCycles` is reached without reaching the goal. | Non-zero |
 | `RESULT FAIL initialize` | The configuration guard rejects an out-of-range value. | Non-zero |
 
 The wall check runs before the goal check. A pose that is both clear of the goal and too close to the wall is a failure. [FROM: sim/wall_sim.cpp]
+
+The fixed layer is all `Free`; the wall enters the map only through the SLAM
+layer. Cells the LiDAR has not observed are `Unknown`. The global planner may
+route through them optimistically, and TEB caps entry at `UNKNOWN_SPEED_MPS`,
+so the wall run exercises unknown-space traversal as well as obstacle tracking.
+[FROM: user approval, current task]
 
 > **Note:** The sim uses the approved values compiled into `placeholders.hpp`; it does not pass any `-D` overrides. `initialize()` validates the configuration before the run starts. [FROM: include/core/placeholders.hpp]

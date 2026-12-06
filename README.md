@@ -1,7 +1,7 @@
 # core
 
 > **Status:** Core architecture complete and verified. Ready for physical robot integration.
-> All 17 physical values are approved and compiled in; see `UNKNOWNS.md`.
+> All 23 physical values are approved and compiled in; see `UNKNOWNS.md`.
 
 A header-only-facade C++17 core for an Ackermann-constrained robot. The core is
 a deterministic blackbox with one `step()` call per control cycle. It has no
@@ -12,8 +12,9 @@ Pipeline per `step()`: odometry → map manager → global planner (on demand) �
 TEB local planner → output converter → status.
 
 The global planner is selectable per snapshot: A*, D*-Lite or RRT. All three
-return the same topological guide format and use the same `ROBOT_RADIUS_M`
-clearance boundary as TEB.
+return the same topological guide format and plan on the inscribed guide radius
+`ROBOT_WIDTH_M / 2`, while TEB enforces the full 3-circle body. Unknown cells
+are traversable, optimistically, at `UNKNOWN_SPEED_MPS`.
 
 ## Build
 
@@ -83,7 +84,7 @@ target_compile_definitions(core INTERFACE
 > itself) so every translation unit uses the same value. The installed package
 > has no CMake hook for this, so pass overrides when building the core.
 
-`initialize()` validates all 18 configured values and returns `Status::Fault`
+`initialize()` validates all 23 configured values and returns `Status::Fault`
 if any is outside its physical domain. `Core::step()` refuses to run before a
 `Valid` `initialize()`. The approved values are compiled in; override them only
 through a reviewed change.
@@ -101,7 +102,7 @@ must stay valid for the lifetime of the `Core`. `Core` is not copyable.
 | `slam_overlay` | `map::MutableGridMap` | SLAM layer. Updated in place each cycle |
 | `inflation` | `map::MutableGridMap` | Inflation layer, written each cycle |
 | `composed` | `map::MutableGridMap` | Costmap the planners read, written each cycle |
-| `teb_workspace` | `teb::TebWorkspace` | TEB scratch: four arrays of `2 * horizon_steps` reals, plus `horizon_steps + 1` poses |
+| `teb_workspace` | `teb::TebWorkspace` | TEB scratch: four arrays of `2 * horizon_steps` reals, `horizon_steps + 1` poses, and the map manager's clearance distance field (`N` reals, `2 * max(W, H) + 2` reals, `max(W, H)` indices) |
 | `workspace` | `global_planner::PlannerWorkspace` | Caller-owned A*, D*-Lite and RRT scratch, including the two clearance caches |
 | `waypoints` | `global_planner::WaypointBuffer` | Output storage for the global guide |
 
@@ -122,7 +123,7 @@ buffer; `plan()` and `step()` perform no heap allocation.
 | `PlannerWorkspace::dstar` | all eight arrays non-null, `capacity >= N`; A* `parent` and `heap` are reused for the dirty list and extracted chain | `N * (4 * sizeof(real) + 2 * sizeof(std::size_t) + 2)` |
 | `PlannerWorkspace::rrt` | `capacity >= max_nodes`; the A* `heap` must cover `N` for the smoothed cell chain | `max_nodes * (sizeof(Point2D) + 2 * sizeof(std::size_t))` |
 | `WaypointBuffer` | `capacity >= N` | `N * sizeof(Point2D)` |
-| `teb::TebWorkspace` | four arrays of `2 * horizon_steps` reals, `horizon_steps + 1` poses | `4 * 2 * horizon_steps * sizeof(real) + (horizon_steps + 1) * sizeof(Pose2D)` |
+| `teb::TebWorkspace` | four arrays of `2 * horizon_steps` reals, `horizon_steps + 1` poses, plus a distance field: `N` reals, `2 * max(W, H) + 2` reals, `max(W, H)` indices | `4 * 2 * horizon_steps * sizeof(real) + (horizon_steps + 1) * sizeof(Pose2D) + N * sizeof(real) + (2 * max(W, H) + 2) * sizeof(real) + max(W, H) * sizeof(std::size_t)` |
 
 With `real = float`, the A* portion of `PlannerWorkspace` is 25 B per cell on a
 32-bit target and 37 B per cell on a 64-bit host. The D*-Lite and RRT arrays are
@@ -156,7 +157,14 @@ the selected planner only.
 - `Output` always carries `dt`, `timestamp`, `frame_id` (`Frame::Map`) and
   `status`. If any stage is not `Valid`, `next_pose` is NaN.
 - `Output` also carries `v_cmd` (m/s) and `delta_cmd` (rad, positive left) for
-  the first horizon step. Both are NaN when `status` is not `Valid`.
+  the first horizon step. Both are NaN when `status` is not `Valid` and not
+  `GoalReached`. `GoalReached` reports the current pose and exactly zero
+  commands, so the host can stop.
+- `Output::reason` is diagnostic. It names the first failing sensor, the
+  planner outcome (for example `GoalOccupied`) or the local-plan rejection; it
+  never changes the control decision. When `status` is `Valid` it is `None`,
+  except that a cycle running on the previous guide while a bounded planner
+  search resumes reports `PlannerBudgetExhausted`.
 - The core is deterministic. It reads no wall clock, and it holds no hidden
   state beyond the `Core` object.
 
@@ -172,12 +180,27 @@ the selected planner only.
 | Status | Meaning |
 | --- | --- |
 | `Valid` | Stage output is usable |
-| `NoPath` | No collision-free path from the global guide or costmap |
+| `NoPath` | Occupied start or goal, insufficient guide clearance at an endpoint, no route in the composed grid, or no collision-free TEB trajectory |
 | `StaleSensor` | A checked fast-sensor age exceeds `SENSOR_STALE_TIMEOUT_S` (PH-0005), or a newly delivered LiDAR sweep exceeds `LIDAR_STALE_TIMEOUT_S` (PH-0023) |
-| `PlannerTimeout` | A*/D*-Lite exceeded `max_expansions`, or RRT exhausted `max_nodes` without reaching the goal tolerance |
+| `PlannerTimeout` | A*/D*-Lite exceeded `max_expansions`, or RRT exhausted `max_nodes` without reaching the goal tolerance. The search state is resumable and the previous guide is kept while the request is unchanged |
 | `Fault` | Invalid input, uninitialized core, placeholder guard, or undersized buffer. Also a negative or non-finite sensor age |
+| `GoalReached` | The pose is within `GOAL_TOLERANCE_M` of the goal. `v_cmd` and `delta_cmd` are exactly zero and `next_pose` is the current pose |
 
 There are no silent fallbacks. A non-`Valid` status is always reported.
+
+### Reason codes
+
+`Reason` explains the status. The main groups:
+
+| Reason | Meaning |
+| --- | --- |
+| `None` | No diagnosis; the normal value for `Valid` and `GoalReached` |
+| `NotInitialized`, `ConfigInvalid`, `DtMismatch`, `BufferInvalid` | Setup or interface failure |
+| `SampleTimeInvalid`, `StalePose`, `StaleLidar`, `StaleEncoder`, `StaleGyro`, `StaleSteering` | Sensor freshness |
+| `OdometryInvalid`, `MapInvalid`, `GuideInvalid`, `PoseInvalid`, `StateInvalid` | Stage input failure |
+| `StartOccupied`, `GoalOccupied`, `StartTooClose`, `GoalTooClose`, `NoPath` | Global planning outcome |
+| `PlannerBudgetExhausted` | Expansion or node budget spent; A*/D*-Lite state is resumable |
+| `LocalPlanBlocked`, `NumericalFault` | TEB collision rejection or non-finite optimization result |
 
 ## Known limitations
 
@@ -194,8 +217,15 @@ There are no silent fallbacks. A non-`Valid` status is always reported.
   unchanged, but this is a D*-Lite-specific shaping assumption. See
   `sim/README.md` for the passing runs.
 - **No version file.** The installed package has no version file yet.
-- **Physical values.** All 18 values are resolved and compiled in. Overriding
+- **Physical values.** All 23 values are resolved and compiled in. Overriding
   them requires a rebuild; `initialize()` rejects out-of-range values.
+- **Footprint is provisional.** `ROBOT_WIDTH_M`, `ROBOT_FRONT_EXTENT_M` and
+  `ROBOT_REAR_EXTENT_M` are approved floor-test dimensions, not a
+  CAD measurement. A dimension change requires re-running the acceptance
+  matrix.
+- **Wall baseline moved.** The 3-circle body and inscribed guide radius change
+  the historical wall outcome. The wall is a baseline, not an acceptance test;
+  see `sim/README.md`.
 
 ## Example
 
@@ -239,6 +269,9 @@ int main() {
     std::vector<real> teb_probe(2 * kHorizon);
     std::vector<real> teb_cand(2 * kHorizon);
     std::vector<Pose2D> teb_trajectory(kHorizon + 1);
+    std::vector<real> teb_field(N * N);
+    std::vector<real> teb_field_scratch(2 * N + 2);
+    std::vector<std::size_t> teb_field_index(N);
 
     teb::TebConfig teb_cfg{};
     teb_cfg.horizon_steps = kHorizon;
@@ -246,7 +279,7 @@ int main() {
     teb_cfg.target_speed = 0.3;  // m/s; must not exceed MAX_SPEED_MPS
     teb_cfg.iterations = 100;
     teb_cfg.step_size = 0.1;
-    teb_cfg.fd_epsilon = 1e-6;
+    teb_cfg.fd_epsilon = 1e-3;  // above float rounding noise in the cost
     teb_cfg.w_guide = 1.0;
     teb_cfg.w_obstacle = 10.0;
     teb_cfg.w_speed = 0.1;
@@ -282,7 +315,10 @@ int main() {
               planner_ws,
               teb::TebWorkspace{teb_x.size(), teb_x.data(), teb_grad.data(),
                                 teb_probe.data(), teb_cand.data(),
-                                teb_trajectory.size(), teb_trajectory.data()},
+                                teb_trajectory.size(), teb_trajectory.data(),
+                                teb_field.size(), teb_field.data(),
+                                teb_field_scratch.size(), teb_field_scratch.data(),
+                                teb_field_index.size(), teb_field_index.data()},
               global_planner::WaypointBuffer{waypoints.data(), waypoints.size()});
 
     if (core.initialize() != Status::Valid) {

@@ -20,7 +20,7 @@ and none is built by default:
 | LiDAR | 180 beams over -1.57 to 1.57 rad |
 | Cycle period | 0.1 s |
 | Max cycles | 800 |
-| Wall clearance | 0.05 m beyond robot radius |
+| Wall clearance | 0.05 m beyond each footprint circle radius |
 
 The plant model assumes the robot tracks `next_pose` exactly each cycle, with
 no actuator or sensor noise. Sensor values are derived from the applied motion,
@@ -39,7 +39,10 @@ cmake -S . -B build -DROBOT_CORE_BUILD_SIM=ON \
         -DWHEEL_RADIUS_M=<value> -DLIDAR_MOUNT_X_M=<value> \
         -DLIDAR_MOUNT_Y_M=<value> -DLIDAR_MOUNT_THETA_RAD=<value> \
         -DLIDAR_MAX_RANGE_M=<value> -DGLOBAL_PLANNER_REPLAN_PERIOD_S=<value> \
-        -DROBOT_RADIUS_M=<value> -DMAX_ACCEL_MPS2=<value> \
+        -DROBOT_WIDTH_M=<value> -DROBOT_FRONT_EXTENT_M=<value> \
+        -DROBOT_REAR_EXTENT_M=<value> -DGOAL_TOLERANCE_M=<value> \
+        -DMIN_SPEED_MPS=<value> -DUNKNOWN_SPEED_MPS=<value> \
+        -DMAX_ACCEL_MPS2=<value> \
         -DMAX_STEER_RATE_RADPS=<value> -DPATH_SMOOTH_MARGIN_M=<value> \
         -DPATH_SMOOTH_MAX_SEGMENT_M=<value>"
 cmake --build build --target wall_sim
@@ -86,7 +89,7 @@ cycle t x y theta status dist_goal clearance
 | `theta` | rad | Heading |
 | `status` | enum | `Status` value from `core.hpp` (0 = `Valid`, 1 = `NoPath`, ...) |
 | `dist_goal` | m | Distance to goal |
-| `clearance` | m | Distance to the wall minus `ROBOT_RADIUS_M` |
+| `clearance` | m | Distance from the nearest of the three footprint circles to the wall, minus the circle radius |
 
 The run ends with exactly one `RESULT` line:
 
@@ -109,41 +112,46 @@ weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=500 final 7.926809788 7.814095497 0.975403070` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT SUCCESS cycles=479 final 8.168787003 7.915362835 1.758280039` | Reaches the 0.2 m goal tolerance |
-| `rrt` | `RESULT FAIL max cycles (800) reached without goal, final 5.072731972 1.747070789 1.458074331` | Known limitation, see below |
+| `astar` | `RESULT SUCCESS cycles=513 final 7.934571743 7.825733662 1.087340593` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT FAIL max cycles (800) reached without goal, final 7.683037281 6.665812016 -0.346580267` | Nominal baseline miss, recorded not tuned |
+| `rrt` | `RESULT SUCCESS cycles=399 final 7.932327747 7.821430683 1.150513411` | Reaches the 0.2 m goal tolerance |
 
-At `ROBOT_RADIUS_M = 0.30 m` the wall outcome moved with the contraction mode:
-D*-Lite reached the goal at 492 cycles with contraction on and exhausted the
-800-cycle cap with `-ffp-contract=off` [FROM: Phase B measurement, Task 5]. The
-outcome is identical at `-O0` and `-O2` within a mode, so this is a rounding
+With the former 0.30 m single circle the wall outcome moved with the contraction
+mode: D*-Lite reached the goal at 492 cycles with contraction on and exhausted
+the 800-cycle cap with `-ffp-contract=off` [FROM: Phase B measurement, Task 5].
+The outcome is identical at `-O0` and `-O2` within a mode, so this is a rounding
 sensitivity, not an optimisation artifact: contraction changes the last bits of
 the cost sums and the ties between equal-cost grid neighbours, and near the
 wall-end corner that is enough to change whether the guide is trackable. That
-history is why the wall is a baseline, not a certification test. At the current
-0.15 m radius the pinned command reaches the goal with D*-Lite in 479 cycles;
-RRT now fails, and both results are recorded above.
+history is why the wall is a baseline, not a certification test. The current
+3-circle footprint moved the three outcomes again: A* and RRT now reach the
+goal, D*-Lite does not. All three are recorded above, not tuned.
+
+**Known limitation — wall D*-Lite.** The 800-cycle `max_cycles` result is
+accepted as the new baseline. It is not a clearance violation and not an
+acceptance failure; the wall scenario is kept only as a regression baseline.
+The nominal acceptance matrix below passes 6/6 [FROM: user decision, current
+task].
 
 `acceptance_sim` is the scenario that certifies a build. Its scenarios keep every
-boolean decision 0.1 m away from its threshold. At `ROBOT_RADIUS_M = 0.30 m` it
-passed 3/3 in **both** contraction modes (see the cross-build table below); at
-0.15 m the pinned build passes five of six runs, because `box/rrt` now stalls.
+boolean decision 0.1 m away from its threshold. The current pinned build passes
+all six nominal runs.
 
 The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
-`docs/method_algorithms.md`; the physical clearance check remains
-`ROBOT_RADIUS_M = 0.15 m` and the final soft target is 0.45 m. The 12-step TEB
-preview is long enough to see past the wall-end corner that caused `NoPath` at
-10 steps. TEB caps the effective horizon at 10 when the incoming guide has
-fewer waypoints than the configured horizon; this keeps short RRT guides from
-being optimized against nonexistent points. The `rrt` run also uses the
-straight-line shortcut, reserved exact-goal slot, and backward line-of-sight
-pull.
+`docs/method_algorithms.md`; the physical guide boundary is now the inscribed
+half-width `ROBOT_WIDTH_M / 2 = 0.10 m`, while TEB enforces the 3-circle body,
+and the final soft target is still 0.45 m. The 12-step TEB preview is long
+enough to see past the wall-end corner that caused `NoPath` at 10 steps. TEB
+caps the effective horizon at 10 when the incoming guide has fewer waypoints
+than the configured horizon; this keeps short RRT guides from being optimized
+against nonexistent points. The `rrt` run also uses the straight-line shortcut,
+reserved exact-goal slot, and backward line-of-sight pull.
 
-`clearance` is distance to the wall minus `ROBOT_RADIUS_M`, so a positive value
-means the robot circle is still outside the wall. The harness fails when it
-falls below the separate 0.05 m margin. A `NoPath` result is a pipeline status,
-not a wall-clearance failure.
+`clearance` is the minimum over the three footprint circles of (distance to the
+wall minus the circle radius), so a positive value means the whole body is
+outside the wall. The harness fails when it falls below the separate 0.05 m
+margin. A `NoPath` result is a pipeline status, not a wall-clearance failure.
 
 ## Deterministic acceptance test
 
@@ -163,36 +171,30 @@ acceptance_sim [corridor|box] [astar|dstar|rrt] [sweep | dx dy]
 The obstacles sit in the fixed-borders layer, so every planner knows the map
 from cycle 0 and the run tests planning and tracking, not exploration. Pass
 criteria: every cycle `Valid`, goal reached inside the cycle cap, and the
-physical distance to every obstacle at or above `ROBOT_RADIUS_M + 0.05` m.
+physical distance from the 3-circle body to every obstacle at or above 0.05 m (edge to
+obstacle, with the circle radius already subtracted).
 
-Results at `-O2`:
+Results at `-O2` (current footprint):
 
 | Scenario | Planner | Cycles | Min clearance, m | `TRACE` hash |
 | --- | --- | --- | --- | --- |
-| `corridor` | `astar` | 166 | 0.722 | `8490641D` |
-| `corridor` | `dstar` | 166 | 0.769 | `8490641D` |
-| `corridor` | `rrt` | 163 | 0.834 | `E5753D37` |
-| `box` | `astar` | 348 | 0.106 | `E6956AF5` |
-| `box` | `dstar` | 361 | 0.165 | `2729E07F` |
-| `box` | `rrt` | 900, `max_cycles` | 0.140 | none printed |
+| `corridor` | `astar` | 164 | 0.794 | `6E8F5D95` |
+| `corridor` | `dstar` | 166 | 0.812 | `8490641D` |
+| `corridor` | `rrt` | 163 | 0.884 | `E5753D37` |
+| `box` | `astar` | 347 | 0.104 | `332CD657` |
+| `box` | `dstar` | 370 | 0.151 | `17D7588D` |
+| `box` | `rrt` | 469 | 0.241 | `BFA9C2CF` |
 
-Each run ends with a `TRACE ... hash=` line over the per-cycle status. Compare
-that hash across builds; identical means the same status on every cycle. The
-per-cycle table is printed too, so a divergence can be located by diffing two
-runs.
-
-**Known limitation — RRT at `ROBOT_RADIUS_M = 0.15 m`.** `box/rrt` exhausts the
-900-cycle cap at `(3.405868, 0.290174, -1.055983)` and reports
-`reason=max_cycles`; the pose repeats to the last printed digit over the final
-cycles, so the robot is stalled rather than converging slowly. The scenario
-passed at 0.30 m (`BFA9C2CF`), so the failure appeared with the radius change.
-The wall RRT run fails the same way: 800 cycles, final
-`(5.072732, 1.747071, 1.458074)`. Both are accepted into this baseline and were
-not diagnosed or tuned [FROM: user decision, current task].
+All six nominal runs pass. `box/rrt` no longer stalls: the 3-circle body and the
+inscribed guide radius replace the single 0.15 m circle that produced the
+earlier `max_cycles` failure. Each run ends with a `TRACE ... hash=` line over
+the per-cycle status. Compare that hash across builds; identical means the same
+status on every cycle. The per-cycle table is printed too, so a divergence can
+be located by diffing two runs.
 
 **Cross-build rule:** builds must match in `-ffp-contract`, not just in `-O`
 level. `-O0` and `-O2` agree exactly when the contraction mode matches.
-Measured 2026-12-01 on host x86-64 at `ROBOT_RADIUS_M = 0.30 m`:
+Measured 2026-12-01 on host x86-64 with the former 0.30 m single circle:
 
 | Build | corridor | box |
 | --- | --- | --- |
@@ -200,17 +202,27 @@ Measured 2026-12-01 on host x86-64 at `ROBOT_RADIUS_M = 0.30 m`:
 | contraction off | pass (3/3) | pass (3/3) |
 
 `-ffp-contract=off` is pinned in `CMakeLists.txt`, so there is one mode to
-certify, at two optimisation levels. `TebConfig::planning_margin_m` is 0.03 m in
-both harnesses: the optimizer aims that far outside `ROBOT_RADIUS_M` so a
+certify. The current baseline was measured at `-O2` with that pin; an `-O0`
+re-run is not part of this task. `TebConfig::planning_margin_m` is 0.03 m in
+both harnesses: the optimizer aims that far outside each circle radius so a
 descent that stops a fraction of a millimetre short still leaves the accepted
-plan outside the physical radius. The hard safety gate is unchanged.
+plan outside the physical circle. The hard safety gate is unchanged.
 
 `sweep` runs the nominal start pose plus the four ±1 mm corners and requires
-every run to pass. At `ROBOT_RADIUS_M = 0.30 m` the pinned build passed
-`box/dstar` 5/5, `box/astar` 4/5 and `box/rrt` 3/5; every failure was
-`reason=max_cycles`, not a clearance violation [FROM: Phase B measurement,
-Task 4]. The sweep was not re-run at 0.15 m. The nominal pose is one of its five
-runs, and `box/rrt` now fails at that pose, so `box/rrt` can no longer reach 5/5.
+every run to pass. With the current footprint: `corridor` passes 5/5 for all
+three planners; `box/astar` passes 5/5; `box/dstar` passes 3/5 and `box/rrt`
+passes 3/5. Every miss is a `NoPath` status at a perturbed start (plus one
+`max_cycles` for `box/dstar`), never a clearance violation [FROM: Phase B
+measurement, current task]. The nominal pose is one of the five runs, so the
+full matrix above is the certified result and the sweep records start-pose
+sensitivity.
+
+**Open robustness item — box sweeps 3/5.** `box/dstar` and `box/rrt` pass three
+of five starts; every miss is `NoPath` at a perturbed pose (plus one
+`max_cycles` for `box/dstar`), never a clearance violation. This is accepted as
+the new baseline: optimistic unknown/start-pose assumptions make those two
+runs start-sensitive. Whether 5/5 is required is left to the hardware team
+[FROM: user decision, current task].
 
 ## TEB option diagnostic
 

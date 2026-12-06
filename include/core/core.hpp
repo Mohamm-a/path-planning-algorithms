@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "core/placeholders.hpp"
@@ -75,12 +76,48 @@ enum class Frame {
 };
 
 // Status [FROM: AGENTS.md section 2]. No silent fallbacks.
+// GoalReached is a successful terminal state: the core commands zero speed and
+// steering and the host may stop the goal. It is appended after Fault so the
+// numeric values of the earlier states do not move [FROM: user approval,
+// current task].
 enum class Status {
     Valid,
     NoPath,
     StaleSensor,
     PlannerTimeout,
     Fault,
+    GoalReached,
+};
+
+// Why the output carries its status [FROM: user approval, current task].
+// Reason is diagnostic only: it never changes the control decision. None is
+// the normal value for Valid, except that a Valid cycle running on the previous
+// guide while a bounded planner search resumes reports PlannerBudgetExhausted.
+enum class Reason : std::uint8_t {
+    None = 0,
+    NotInitialized,        // step() before a Valid initialize()
+    ConfigInvalid,         // placeholder, configuration or buffer is unusable
+    DtMismatch,            // snapshot.dt differs from TebConfig::step_dt
+    SampleTimeInvalid,     // a sample age is negative or non-finite
+    StalePose,
+    StaleLidar,
+    StaleEncoder,
+    StaleGyro,
+    StaleSteering,
+    OdometryInvalid,       // odometry input or estimation failed
+    MapInvalid,            // map manager update failed
+    GuideInvalid,          // global guide is missing or malformed
+    BufferInvalid,         // caller-owned output or workspace is too small
+    PoseInvalid,           // pose, odometry speed or steering is not finite
+    StateInvalid,          // initial speed or steering lies outside its limit
+    NumericalFault,        // optimization or extraction produced a non-finite value
+    StartOccupied,         // start cell is Occupied: NoPath
+    GoalOccupied,          // goal cell is Occupied: NoPath
+    StartTooClose,         // start has less than the guide radius of clearance
+    GoalTooClose,          // goal has less than the guide radius of clearance
+    NoPath,                // search proved no route exists
+    PlannerBudgetExhausted,  // expansion/node budget spent; state is resumable
+    LocalPlanBlocked,      // no collision-free TEB trajectory
 };
 
 // One immutable control-cycle snapshot [FROM: AGENTS.md section 2].
@@ -119,17 +156,26 @@ struct Output {
     double timestamp;   // s; caller-defined epoch
     Frame frame_id;     // Frame::Map
     Status status = Status::Fault;  // no-silent-fallback default
-    // v_cmd and delta_cmd are NaN whenever status is not Valid, matching
-    // next_pose [FROM: user approval, Q5].
+    Reason reason = Reason::None;   // why status has this value
+    // v_cmd and delta_cmd are NaN whenever status is not Valid and not
+    // GoalReached, matching next_pose [FROM: user approval, Q5].
+    // GoalReached commands exactly zero speed and zero steering, and next_pose
+    // is the current pose [FROM: user approval, current task].
 };
 
-// Configuration guard [PH-0001 to PH-0022, see placeholders.hpp]. The compiled
+// Configuration guard [PH-0001 to PH-0029, see placeholders.hpp]. The compiled
 // values are approved; this still rejects an override outside the physical
 // domain. Returns Status::Valid only when every configured value is usable:
 //   - speed, steering, wheelbase, resolution, wheel radius, range, replan
-//     period, radius, acceleration and steering rate: must be > 0.0.
+//     period, footprint extents, goal tolerance, accelerations and steering
+//     rate: must be > 0.0.
+//   - the 3-circle footprint must cover the body:
+//     ROBOT_FRONT_EXTENT_M + ROBOT_REAR_EXTENT_M >= ROBOT_WIDTH_M.
 //   - PH-0007 inflation: must be >= 0.0 (zero means no inflation).
 //   - PH-0021 margin: must be >= 0.0 (zero means footprint only).
+//   - PH-0028 and PH-0029 speeds: MIN_SPEED_MPS <= UNKNOWN_SPEED_MPS <=
+//     MAX_SPEED_MPS; the deadband and the unknown cap must not contradict the
+//     speed box.
 //   - mount poses: must be finite.
 // Fault is returned, never a silent fallback [ASSUMED: physical reasoning].
 inline Status initialize() {
@@ -148,7 +194,15 @@ inline Status initialize() {
         std::isfinite(LIDAR_MAX_RANGE_M) && LIDAR_MAX_RANGE_M > 0.0 &&
         std::isfinite(GLOBAL_PLANNER_REPLAN_PERIOD_S) &&
         GLOBAL_PLANNER_REPLAN_PERIOD_S > 0.0 &&
-        std::isfinite(ROBOT_RADIUS_M) && ROBOT_RADIUS_M > 0.0 &&
+        std::isfinite(ROBOT_WIDTH_M) && ROBOT_WIDTH_M > 0.0F &&
+        std::isfinite(ROBOT_FRONT_EXTENT_M) && ROBOT_FRONT_EXTENT_M > 0.0F &&
+        std::isfinite(ROBOT_REAR_EXTENT_M) && ROBOT_REAR_EXTENT_M > 0.0F &&
+        ROBOT_FRONT_EXTENT_M + ROBOT_REAR_EXTENT_M >= ROBOT_WIDTH_M &&
+        std::isfinite(GOAL_TOLERANCE_M) && GOAL_TOLERANCE_M > 0.0F &&
+        std::isfinite(MIN_SPEED_MPS) && MIN_SPEED_MPS > 0.0F &&
+        std::isfinite(UNKNOWN_SPEED_MPS) && UNKNOWN_SPEED_MPS > 0.0F &&
+        MIN_SPEED_MPS <= UNKNOWN_SPEED_MPS &&
+        UNKNOWN_SPEED_MPS <= MAX_SPEED_MPS &&
         std::isfinite(MAX_ACCEL_MPS2) && MAX_ACCEL_MPS2 > 0.0 &&
         std::isfinite(MAX_STEER_RATE_RADPS) && MAX_STEER_RATE_RADPS > 0.0 &&
         std::isfinite(PATH_SMOOTH_MARGIN_M) && PATH_SMOOTH_MARGIN_M >= 0.0 &&

@@ -166,8 +166,9 @@ a field whose geometry does not match the incoming costmap is a `Fault`, not a
 silent rebuild. The field at a cell centre bounds the pose clearance from below
 by half a diagonal, so the exact `clearance()` scan is still used where the
 field cannot prove the pose clear, and the final rollout gate stays exact at
-`ROBOT_RADIUS_M`. On the car this costs one rebuild per LiDAR sweep rather than
-one per control cycle.
+the footprint circle radius. The field is built from `Occupied` cells only;
+`Unknown` cells are traversable. On the car this costs one rebuild per LiDAR
+sweep rather than one per control cycle. [FROM: user approval, current task]
 
 Two properties matter for a slow LiDAR:
 
@@ -176,20 +177,25 @@ Two properties matter for a slow LiDAR:
 
 When a sweep is new, its age is compared with `LIDAR_STALE_TIMEOUT_S` (5.5 s), not the 1.0 s fast-sensor threshold. The separate budget covers a roughly five-second sweep whose timestamp is stamped at the start; the pose, encoder, gyro and steering checks keep the short 1.0 s timeout.
 
-The costmap is conservative. Cells that have never been observed are `Unknown`, and all three planners treat `Unknown` as blocked. This prevents planning through unseen space, at the cost of requiring the map to be explored before a route can be found.
+Cells that have never been observed are `Unknown`. All three planners treat them as traversable, optimistically: a route may cross unseen space, and TEB caps a step that starts in or enters `Unknown` at `UNKNOWN_SPEED_MPS`. A known obstacle still blocks, because `Occupied` cells and their inflation are excluded by `map::clearance()`. [FROM: user approval, current task]
 
 ### 3.3 Global planners: A*, D*-Lite and RRT
 
-The selected global planner runs on demand: when the goal changes, when the map generation changes, or when the replan period has elapsed. It searches the composed costmap, not the raw LiDAR frame. All three planners return the same guide format and use the shared `map::clearance()` boundary with `ROBOT_RADIUS_M`; there is no fixed clearance disk.
+The selected global planner runs on demand: when the goal changes, when the map generation changes, or when the replan period has elapsed. It searches the composed costmap, not the raw LiDAR frame. All three planners return the same guide format and use the shared `map::clearance()` boundary with the inscribed guide radius `ROBOT_WIDTH_M / 2`; there is no fixed clearance disk. TEB enforces the wider physical body, so a narrow guide never rejects a corridor the car can pass. [FROM: user approval, current task]
 
 ```text
-function PLAN_A_STAR(start, goal, composed_map):
+function PLAN_A_STAR(start, goal, composed_map, map_generation):
     if start or goal is outside the grid, or the grid is unusable:
         return Fault
     if start or goal is Occupied:
-        return Fault
-    if start or goal is Unknown:
-        return NoPath
+        return NoPath with StartOccupied or GoalOccupied
+    (Unknown cells are traversable)
+
+    if the suspended search is keyed on the same start cell, goal cell and
+    map generation:
+        continue that open list and cost field
+    else:
+        reset the arrays and push the start
 
     open_list = min-heap ordered by f = g + h
     g[start] = 0
@@ -199,14 +205,16 @@ function PLAN_A_STAR(start, goal, composed_map):
         current = pop the cell with the lowest f
         if current is the goal:
             reconstruct the path through the parent links
+            mark the suspended state finished
             break
         if expansions reached the configured budget:
-            return PlannerTimeout
+            keep the open list and cost field
+            return PlannerTimeout with PlannerBudgetExhausted
 
         expansions += 1
         for each of the eight neighbours:
             skip if the neighbour is closed
-            skip if line_is_clear(current, neighbour, ROBOT_RADIUS_M) is false
+            skip if line_is_clear(current, neighbour, guide_radius) is false
             tentative = g[current] + step_cost
             if tentative improves g[neighbour]:
                 update parent and g; insert or decrease the key
@@ -220,13 +228,13 @@ function PLAN_A_STAR(start, goal, composed_map):
 
 The heuristic is octile distance, which is consistent for the eight-connected move costs. Ties are broken by the lower cell index, so the search is deterministic.
 
-`line_is_clear` walks the candidate segment with Bresenham and requires `clearance(cell centre, ROBOT_RADIUS_M) >= ROBOT_RADIUS_M` at every visited cell. This is the same physical boundary the local planner uses.
+`line_is_clear` walks the candidate segment with Bresenham and requires `clearance(cell centre, guide_radius) >= guide_radius` at every visited cell, where `guide_radius = ROBOT_WIDTH_M / 2`. TEB uses the same `clearance()` function but checks the full 3-circle body.
 
 Smoothing shortens the path by jumping to the farthest cell that is visible along a straight line. Every cell along the candidate segment must satisfy the shared clearance, and the jump length is capped. The result is a topological guide: a short polyline that tells the local planner where to go, not a full trajectory.
 
-D*-Lite keeps its `g`, `rhs` and priority queue across calls. Geometry or goal changes reinitialize the cost field; start motion updates the accumulated `km`; map changes are diffed against the previous snapshot and the affected vertices are repaired. Extraction minimises `step + g`, then octile distance to the goal, then the lower cell index. Each D*-Lite step also carries a soft clearance preference below 0.45 m; it shapes the route but does not replace the strict `ROBOT_RADIUS_M` check. Its cell-centre chain allows two extra cells over the A* smoothing cap. It reports `NoPath` when the start cannot be made consistent and `PlannerTimeout` when the expansion budget is exhausted.
+D*-Lite keeps its `g`, `rhs` and priority queue across calls. Geometry or goal changes reinitialize the cost field; start motion updates the accumulated `km`; map changes are diffed against the previous snapshot and the affected vertices are repaired. Extraction minimises `step + g`, then octile distance to the goal, then the lower cell index. Each D*-Lite step also carries a soft clearance preference below 0.45 m; it shapes the route but does not replace the strict guide-radius check. Its cell-centre chain allows two extra cells over the A* smoothing cap. It reports `NoPath` when the start cannot be made consistent and `PlannerTimeout` when the expansion budget is exhausted. A budget-exhausted search keeps its queue and resumes on the next call; the facade keeps the previous guide while the request is unchanged.
 
-RRT grows a bounded tree with linear nearest-neighbour search, a deterministic xorshift32 seed, goal-biased samples, step-size steering and a `line_is_clear` edge check. It keeps the cheapest goal-tolerance node over the sampling budget, reserves a slot for the exact goal, appends it when that edge is clear, and pulls line-of-sight shortcuts from the goal back toward the root before smoothing. A clear start-to-goal segment returns directly. Exhausting `max_nodes` returns `PlannerTimeout`; it never falls back to A*.
+RRT grows a bounded tree with linear nearest-neighbour search, a deterministic xorshift32 seed, goal-biased samples, step-size steering and a `line_is_clear` edge check. It keeps the cheapest goal-tolerance node over the sampling budget, reserves a slot for the exact goal, appends it when that edge is clear, and pulls line-of-sight shortcuts from the goal back toward the root before smoothing. A clear start-to-goal segment returns directly. Exhausting `max_nodes` returns `PlannerTimeout`; it never falls back to A*. Unlike A* and D*-Lite, RRT rebuilds its tree on every call, so a timeout keeps the previous guide but does not resume the tree.
 
 ### 3.4 Local planner: projected finite-difference TEB
 
@@ -235,16 +243,17 @@ The local planner runs every cycle. It optimizes a sequence of `N` speeds and `N
 The cost function has five terms:
 
 ```text
-J = sum over trajectory points of:
-        w_guide    * (distance to the guide polyline)^2
-      + w_obstacle * max(0, robot_radius - clearance)^2
+J = sum over trajectory points k of:
+        w_guide * (distance to the guide polyline)^2
+      + sum over the 3 footprint circles c of
+            w_obstacle * max(0, aimed_radius - clearance(centre(k, c)))^2
   + sum over horizon steps of:
         w_speed        * (speed - target_speed)^2
       + w_accel        * (speed_k - speed_{k-1})^2
       + w_steer_change * (steering_k - steering_{k-1})^2
 ```
 
-The guide term pulls the trajectory toward the global route. The obstacle term penalizes any point closer than the robot radius to a blocked cell, using the pre-computed distance field where it can prove the point clear and the exact `clearance()` scan otherwise. The speed term tracks the reference speed, while the acceleration and steering-change terms discourage abrupt commands. All weights are runtime configuration; the core supplies no defaults.
+The guide term pulls the trajectory toward the global route. The obstacle term tests every circle of the 3-circle body against `aimed_radius = ROBOT_WIDTH_M / 2 + planning_margin_m`, using the pre-computed distance field where it can prove the point clear and the exact `clearance()` scan otherwise. Radius is 0.10 m with centres at 0.04, 0.12 and 0.20 m from the rear axle for the approved dimensions; the circles span the body length and width on the centreline, while the rectangle's corners lie outside them. The speed term tracks the reference speed, while the acceleration and steering-change terms discourage abrupt commands. All weights are runtime configuration; the core supplies no defaults.
 
 The optimizer is a projected finite-difference descent:
 
@@ -284,11 +293,14 @@ Projection enforces the physical limits before every cost evaluation:
 | Maximum speed | 0.3 m/s |
 | Maximum acceleration | 1.0 m/s² |
 | Maximum steering rate | pi/3 rad/s |
-| Robot radius | 0.15 m |
+| Footprint | 0.20 m wide, 0.30 m front / 0.06 m rear; 3 circles of radius 0.10 m |
+| Minimum nonzero speed | 0.1 m/s |
+| Unknown-space speed cap | 0.1 m/s |
+| Goal tolerance | 0.20 m |
 
-Speeds are clamped to the speed box and to an acceleration window around the previous speed. Steering angles are clamped to the steering box and to a rate window around the previous angle. Because projection happens after every candidate step, the optimizer only searches over feasible histories; the output cannot violate the limits even if the unconstrained gradient points outside them.
+Speeds are clamped to the speed box and to an acceleration window around the previous speed, then to the minimum-speed deadband and the unknown-space cap. The deadband makes the command set `{0} ∪ [0.1, 0.3] m/s`; a nonzero speed below the minimum is raised when the acceleration window allows it, otherwise set to zero. The unknown cap lowers a step that starts in or enters an `Unknown` cell, decelerating within the acceleration window. Steering angles are clamped to the steering box and to a rate window around the previous angle. Because projection happens after every candidate step, the optimizer only searches over feasible histories; the output cannot violate the limits even if the unconstrained gradient points outside them.
 
-The final rollout is checked point by point. If any point on the horizon is inside the robot radius of a blocked cell, the cycle returns `NoPath` rather than publishing a colliding command.
+The final rollout is checked point by point, for every footprint circle. If any circle at any point on the horizon is inside its physical radius of a blocked cell, the cycle returns `NoPath` rather than publishing a colliding command. When the pose is within `GOAL_TOLERANCE_M` of a finite goal, TEB returns `GoalReached` with exactly zero speed and steering before any guide or collision check.
 
 ## 4. Embedded system constraints
 
@@ -321,7 +333,7 @@ This design avoids heap fragmentation, unpredictable allocator latency, and out-
 
 Every physical dimension, limit, calibration, and timing constant is a compile-time `#define` in `placeholders.hpp`. This keeps the physical configuration out of runtime state and guarantees that every translation unit in a build sees the same value.
 
-The 18 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
+The 23 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
 
 | Quantity | Placeholder | Value |
 |---|---|---|
@@ -338,7 +350,12 @@ The 18 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
 | LiDAR yaw | `LIDAR_MOUNT_THETA_RAD` | 0.0 rad |
 | LiDAR maximum range | `LIDAR_MAX_RANGE_M` | 8.0 m |
 | Replan period | `GLOBAL_PLANNER_REPLAN_PERIOD_S` | 0.1 s |
-| Robot radius | `ROBOT_RADIUS_M` | 0.15 m |
+| Body width | `ROBOT_WIDTH_M` | 0.20 m |
+| Front extent | `ROBOT_FRONT_EXTENT_M` | 0.30 m |
+| Rear extent | `ROBOT_REAR_EXTENT_M` | 0.06 m |
+| Goal tolerance | `GOAL_TOLERANCE_M` | 0.20 m |
+| Minimum nonzero speed | `MIN_SPEED_MPS` | 0.1 m/s |
+| Unknown-space speed cap | `UNKNOWN_SPEED_MPS` | 0.1 m/s |
 | Maximum acceleration | `MAX_ACCEL_MPS2` | 1.0 m/s² |
 | Maximum steering rate | `MAX_STEER_RATE_RADPS` | pi/3 rad/s |
 | Path smoothing margin | `PATH_SMOOTH_MARGIN_M` | 0.0 m |
@@ -352,47 +369,53 @@ The guard is intentionally retained after resolution. The values are no longer m
 
 The architecture is exercised end to end by `sim/wall_sim.cpp`, a two-dimensional closed-loop simulation. A virtual robot moves from a start pose to a goal in a 10 m by 10 m world containing one vertical wall. A virtual LiDAR produces 180 beams over a 180-degree forward span. The plant tracks the commanded next pose exactly, and the encoder, steering, and gyro values for the next cycle are derived from that motion, so the core's odometry reproduces the simulated pose.
 
-The simulation runs at 10 Hz with a 0.1 s control period. It uses the approved physical values: 0.15 m robot radius, 0.05 m map resolution, 0.05 m inflation, 0.3 m/s target speed, and the selected global planner plus TEB. The wall is sensed through the LiDAR rather than loaded into the fixed layer, so the map manager, inflation layer, and global planner all participate.
+The simulation runs at 10 Hz with a 0.1 s control period. It uses the approved physical values: the 0.20 m × 0.36 m footprint approximated by three 0.10 m circles, 0.05 m map resolution, 0.05 m inflation, 0.3 m/s target speed, and the selected global planner plus TEB. The wall is sensed through the LiDAR rather than loaded into the fixed layer, so the map manager, inflation layer, and global planner all participate.
 
 A run succeeds only when all of the following hold:
 
 1. The robot reaches the goal within the configured tolerance.
-2. The distance from the wall, minus the robot radius, never falls below the simulation's clearance margin.
+2. The distance from the nearest footprint circle to the wall, minus the circle radius, never falls below the simulation's clearance margin.
 3. Every cycle returns `Valid`; `NoPath`, `StaleSensor`, `PlannerTimeout`, and `Fault` terminate the run.
 4. The run completes within the cycle limit.
 
 The wall harness is a baseline, not a certification test. It sits close enough
 to a boolean decision boundary that contraction of floating-point multiply-adds
-can change the outcome: at `ROBOT_RADIUS_M = 0.30 m` D*-Lite reached the goal in
+can change the outcome: at the former 0.30 m radius D*-Lite reached the goal in
 492 cycles with contraction on and exhausted the 800-cycle cap with it off. In
-the current configuration (0.15 m radius, pinned contraction) A* reaches the goal
-in 500 cycles, D*-Lite in 479, and RRT exhausts the 800-cycle cap
-(final 5.072731972, 1.747070789 for a goal at 8.0, 8.0).
+the current configuration (3-circle footprint, pinned contraction) A* reaches
+the goal in 513 cycles, RRT in 399, and D*-Lite exhausts the 800-cycle cap at
+(7.683037281, 6.665812016). The three outcomes moved with the footprint and the
+inscribed guide radius; they are recorded, not tuned.
 
 The certification scenario is `sim/acceptance_sim`: two scenarios constructed so
 that no boolean decision lies within 0.1 m of its threshold.
 
-| Scenario | Planner | Cycles | Min clearance, m |
-|---|---|---|---|
-| `corridor` | A* / D*-Lite / RRT | 166 / 166 / 163 | 0.722 / 0.769 / 0.834 |
-| `box` | A* / D*-Lite / RRT | 348 / 361 / 900 (`max_cycles`) | 0.106 / 0.165 / 0.140 |
+| Scenario | Planner | Cycles | Min clearance, m | `TRACE` hash |
+|---|---|---|---|---|
+| `corridor` | A* / D*-Lite / RRT | 164 / 166 / 163 | 0.794 / 0.812 / 0.884 | `6E8F5D95` / `8490641D` / `E5753D37` |
+| `box` | A* / D*-Lite / RRT | 347 / 370 / 469 | 0.104 / 0.151 / 0.241 | `332CD657` / `17D7588D` / `BFA9C2CF` |
 
-Five of six runs pass; `box/rrt` stalls at `max_cycles` under the 0.15 m radius
-and is accepted as a known limitation. Each passing run ends with a status-trace
-hash that is identical across optimisation levels within a contraction mode.
+All six nominal runs pass. `box/rrt`, which previously stalled at the 0.15 m
+radius, now reaches the goal. Each run ends with a status-trace hash over the
+per-cycle status; the current baseline was measured at `-O2` with contraction
+off. The former 0.30 m baseline also passed the acceptance scenarios 3/3 in both
+contraction modes; the current footprint was not re-run in both modes.
 
 The build pins `-ffp-contract=off` on the core interface target, so the host
 build and every consumer linking it inherit one rounding mode
 [FROM: Phase A approval, Task 5]. The pin is what makes a result reproducible:
-the wall D*-Lite run succeeds with contraction on and fails with it off, while
-the acceptance scenarios pass 3/3 in both modes. The ESP32 build compiles the
-sources itself and must pass the same flag on its side.
+at the former 0.30 m radius the wall D*-Lite run succeeded with contraction on
+and failed with it off. The ESP32 build compiles the sources itself and must
+pass the same flag on its side.
 
 `acceptance_sim` also has a `sweep` mode that repeats each scenario at the
-nominal start pose and four ±1 mm corners. At `ROBOT_RADIUS_M = 0.30 m` the pinned build
-passed `box/dstar` 5/5, `box/astar` 4/5 and `box/rrt` 3/5; every miss was
-`reason=max_cycles`, never a clearance violation [FROM: Phase B measurement,
-Task 4]. The sweep was not re-run at 0.15 m.
+nominal start pose and four ±1 mm corners. With the current footprint:
+`corridor` passes 5/5 for all three planners; `box/astar` passes 5/5;
+`box/dstar` passes 3/5 and `box/rrt` 3/5. Every miss is a `NoPath` status at a
+perturbed start (plus one `max_cycles` for `box/dstar`), never a clearance
+violation. The nominal pose is one of the five runs, so the full matrix above
+is the certified result and the sweep records start-pose sensitivity.
+[FROM: Phase B measurement, current task]
 
 Runs are built with `-O2 -Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`;
 compilation and the startup guard pass. Exact commands, hashes and per-cycle

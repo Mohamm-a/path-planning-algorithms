@@ -41,8 +41,10 @@ real wrap_angle(real angle) {
 }
 
 // Output for a cycle that failed before a next pose existed. Numeric fields
-// are NaN for the pose; dt and timestamp come from the snapshot.
-Output fault_output(const InputSnapshot& snapshot, Status status) {
+// are NaN for the pose; dt and timestamp come from the snapshot. reason names
+// the specific failing condition [FROM: user approval, current task].
+Output fault_output(const InputSnapshot& snapshot, Status status,
+                    Reason reason) {
     const real nan = std::numeric_limits<real>::quiet_NaN();
     Output out{};
     out.next_pose = Pose2D{nan, nan, nan};
@@ -52,25 +54,39 @@ Output fault_output(const InputSnapshot& snapshot, Status status) {
     out.timestamp = snapshot.timestamp;
     out.frame_id = Frame::Map;
     out.status = status;
+    out.reason = reason;
     return out;
 }
+
+// One checked sample time and the reason it reports when stale.
+struct SampleCheck {
+    double time;
+    Reason stale_reason;
+};
 
 // Checks every sensor sample age against PH-0005 before any stage runs.
 // Age = snapshot.timestamp - sample time. A negative or non-finite age means
 // the sample is from the future or the data is corrupt: Fault. An age above
 // the threshold means stale data: StaleSensor. Any Fault wins over StaleSensor.
-Status sensor_freshness(const InputSnapshot& s) {
-    const std::array<double, 4> sample_times{
-        s.pose_timestamp, s.encoder_timestamp, s.gyro_timestamp,
-        s.steering_timestamp};
+// The reason names the first fault, or the first stale sensor in fixed order
+// [FROM: user approval, current task].
+Status sensor_freshness(const InputSnapshot& s, Reason& reason) {
+    const std::array<SampleCheck, 4> samples{{
+        {s.pose_timestamp, Reason::StalePose},
+        {s.encoder_timestamp, Reason::StaleEncoder},
+        {s.gyro_timestamp, Reason::StaleGyro},
+        {s.steering_timestamp, Reason::StaleSteering},
+    }};
     bool stale = false;
-    for (const double t : sample_times) {
-        const double age = s.timestamp - t;
+    for (const SampleCheck& sample : samples) {
+        const double age = s.timestamp - sample.time;
         if (!std::isfinite(age) || age < 0.0) {
+            reason = Reason::SampleTimeInvalid;
             return Status::Fault;
         }
-        if (age > static_cast<double>(SENSOR_STALE_TIMEOUT_S)) {
+        if (age > static_cast<double>(SENSOR_STALE_TIMEOUT_S) && !stale) {
             stale = true;
+            reason = sample.stale_reason;
         }
     }
     // The LiDAR timestamp is checked only when a new sweep is delivered. A
@@ -81,13 +97,19 @@ Status sensor_freshness(const InputSnapshot& s) {
     if (s.is_new_sweep) {
         const double age = s.timestamp - s.lidar_timestamp;
         if (!std::isfinite(age) || age < 0.0) {
+            reason = Reason::SampleTimeInvalid;
             return Status::Fault;
         }
-        if (age > static_cast<double>(LIDAR_STALE_TIMEOUT_S)) {
+        if (age > static_cast<double>(LIDAR_STALE_TIMEOUT_S) && !stale) {
             stale = true;
+            reason = Reason::StaleLidar;
         }
     }
-    return stale ? Status::StaleSensor : Status::Valid;
+    if (stale) {
+        return Status::StaleSensor;
+    }
+    reason = Reason::None;
+    return Status::Valid;
 }
 
 // Number of waypoints written for the no-goal guide [FROM: user approval, Q4].
@@ -118,7 +140,7 @@ Status no_goal_guide(const InputSnapshot& snapshot, const teb::TebConfig& cfg,
         out.data[i] = Point2D{p.x + d * std::cos(p.theta), p.y + d * std::sin(p.theta)};
     }
     guide = global_planner::GlobalGuide{
-        Status::Valid,
+        Status::Valid, Reason::None,
         global_planner::PointView{out.data, kNoGoalGuideWaypoints}};
     return Status::Valid;
 }
@@ -177,9 +199,14 @@ struct Core::Impl {
         planners;
 
     global_planner::PlanCache cache{false, Point2D{0.0, 0.0}, 0, 0.0};
-    global_planner::GlobalGuide guide{Status::Fault, global_planner::PointView{nullptr, 0}};
+    global_planner::GlobalGuide guide{Status::Fault, Reason::None,
+                                      global_planner::PointView{nullptr, 0}};
     GlobalPlannerKind last_kind = GlobalPlannerKind::AStar;
     bool initialized = false;
+    // True while a bounded planner search is suspended. The previous guide is
+    // kept and the planner is retried next cycle [FROM: user approval, current
+    // task].
+    bool plan_suspended = false;
 
     teb::TebLocalPlanner teb_stage;
     odometry::EncoderGyroOdometry odometry_stage;
@@ -210,24 +237,25 @@ Output Core::step(const InputSnapshot& snapshot) {
 
     // Refuse to run before a Valid initialize() (no silent fallback).
     if (!m.initialized) {
-        return fault_output(snapshot, Status::Fault);
+        return fault_output(snapshot, Status::Fault, Reason::NotInitialized);
     }
 
     // Sensor freshness is checked before any stage runs (PH-0005).
-    const Status freshness = sensor_freshness(snapshot);
+    Reason reason = Reason::None;
+    const Status freshness = sensor_freshness(snapshot, reason);
     if (freshness != Status::Valid) {
-        return fault_output(snapshot, freshness);
+        return fault_output(snapshot, freshness, reason);
     }
 
     // D2: the TEB horizon step must equal the snapshot dt exactly.
     if (m.teb_config.step_dt != snapshot.dt) {
-        return fault_output(snapshot, Status::Fault);
+        return fault_output(snapshot, Status::Fault, Reason::DtMismatch);
     }
 
     // 1. Odometry.
     const odometry::OdometryEstimate od = m.odometry_stage.predict(snapshot);
     if (od.status != Status::Valid) {
-        return fault_output(snapshot, od.status);
+        return fault_output(snapshot, od.status, Reason::OdometryInvalid);
     }
 
     // 2. Map manager: update the SLAM overlay and compose the costmap. A
@@ -236,23 +264,24 @@ Output Core::step(const InputSnapshot& snapshot) {
     if (snapshot.is_new_sweep) {
         const Status map_status = m.map_manager.update(snapshot.pose, snapshot.lidar);
         if (map_status != Status::Valid) {
-            return fault_output(snapshot, map_status);
+            return fault_output(snapshot, map_status, Reason::MapInvalid);
         }
     } else if (m.map_manager.map_generation() == 0) {
         // No sweep has ever been mapped, so there is no map to reuse. Refuse
         // rather than plan on caller-initialized cells.
-        return fault_output(snapshot, Status::Fault);
+        return fault_output(snapshot, Status::Fault, Reason::MapInvalid);
     }
 
     // 3. Global planner, run on demand (goal, map, or period changed).
     const std::size_t idx = static_cast<std::size_t>(snapshot.global_planner);
     if (idx >= m.planners.size()) {
-        return fault_output(snapshot, Status::Fault);
+        return fault_output(snapshot, Status::Fault, Reason::ConfigInvalid);
     }
     // A planner-kind change invalidates the cached plan. needs_replan() does
     // not see the kind, so the cache is marked invalid here.
     if (m.cache.valid && snapshot.global_planner != m.last_kind) {
         m.cache.valid = false;
+        m.plan_suspended = false;
     }
     m.last_kind = snapshot.global_planner;
 
@@ -264,22 +293,59 @@ Output Core::step(const InputSnapshot& snapshot) {
         // fallback. Invalidate the plan cache so a later finite goal with the
         // same coordinates cannot reuse that fallback as a real plan.
         m.cache.valid = false;
+        m.plan_suspended = false;
         const Status guide_status =
             no_goal_guide(snapshot, m.teb_config, m.waypoints, m.guide);
         if (guide_status != Status::Valid) {
-            return fault_output(snapshot, guide_status);
+            return fault_output(snapshot, guide_status, Reason::ConfigInvalid);
         }
     } else {
-        const std::uint64_t generation = m.map_manager.map_generation();
-        if (global_planner::needs_replan(m.cache, snapshot.goal, generation,
-                                         snapshot.timestamp)) {
-            const Point2D start{snapshot.pose.x, snapshot.pose.y};
-            m.guide = m.planners[idx]->plan(start, snapshot.goal,
-                                            m.map_manager.composed(),
-                                            m.planner_config, m.workspace,
-                                            m.waypoints);
-            global_planner::record_plan(m.cache, snapshot.goal, generation,
-                                        snapshot.timestamp);
+        // Arrival skips the planner entirely; TEB reports GoalReached. This
+        // keeps a reached goal from waiting on a bounded search
+        // [FROM: user approval, current task].
+        const real dx = snapshot.goal.x - snapshot.pose.x;
+        const real dy = snapshot.goal.y - snapshot.pose.y;
+        const bool at_goal =
+            std::isfinite(dx) && std::isfinite(dy) &&
+            std::sqrt(dx * dx + dy * dy) <= static_cast<real>(GOAL_TOLERANCE_M);
+
+        if (!at_goal) {
+            const std::uint64_t generation = m.map_manager.map_generation();
+            if (m.plan_suspended ||
+                global_planner::needs_replan(m.cache, snapshot.goal,
+                                             generation, snapshot.timestamp)) {
+                const Point2D start{snapshot.pose.x, snapshot.pose.y};
+                const global_planner::GlobalGuide next =
+                    m.planners[idx]->plan(start, snapshot.goal,
+                                          m.map_manager.composed(), generation,
+                                          m.planner_config, m.workspace,
+                                          m.waypoints);
+                // Degraded mode: a suspended search keeps the previous guide,
+                // but only while the request it was planned for is unchanged.
+                // A new goal or a new map propagates the timeout instead of
+                // driving toward a stale target [FROM: user approval, current
+                // task].
+                const bool same_request =
+                    m.cache.valid && m.cache.goal.x == snapshot.goal.x &&
+                    m.cache.goal.y == snapshot.goal.y &&
+                    m.cache.map_generation == generation;
+                if (next.status == Status::Valid) {
+                    m.guide = next;
+                    m.plan_suspended = false;
+                    global_planner::record_plan(m.cache, snapshot.goal,
+                                                generation,
+                                                snapshot.timestamp);
+                } else if (next.status == Status::PlannerTimeout &&
+                           m.guide.status == Status::Valid && same_request) {
+                    m.plan_suspended = true;
+                } else {
+                    m.guide = next;
+                    m.plan_suspended = false;
+                    global_planner::record_plan(m.cache, snapshot.goal,
+                                                generation,
+                                                snapshot.timestamp);
+                }
+            }
         }
     }
 
@@ -292,6 +358,12 @@ Output Core::step(const InputSnapshot& snapshot) {
     Output out = m.converter_stage.convert(plan, snapshot);
     if (out.status == Status::Valid) {
         out.next_pose.theta = wrap_angle(out.next_pose.theta);
+        if (m.plan_suspended) {
+            // Advisory: the cycle is valid but is running on the previous guide
+            // while a bounded search resumes [FROM: user approval, current
+            // task].
+            out.reason = Reason::PlannerBudgetExhausted;
+        }
     }
     return out;
 }
