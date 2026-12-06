@@ -109,22 +109,25 @@ weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=450 final 7.986184597 7.828714371 1.400843382` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT FAIL max cycles (800) reached without goal, final 7.021774292 6.876531124 -1.067332029` | Stops 1.49 m short of the goal at (8.0, 8.0) |
-| `rrt` | `RESULT SUCCESS cycles=415 final 7.937547684 7.822445869 1.173334837` | Reaches the 0.2 m goal tolerance |
+| `astar` | `RESULT SUCCESS cycles=500 final 7.926809788 7.814095497 0.975403070` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT SUCCESS cycles=479 final 8.168787003 7.915362835 1.758280039` | Reaches the 0.2 m goal tolerance |
+| `rrt` | `RESULT FAIL max cycles (800) reached without goal, final 5.072731972 1.747070789 1.458074331` | Known limitation, see below |
 
-**The wall D*-Lite failure in the pinned mode is expected, not a regression to
-fix.** With contraction on, the same command reaches the goal at 492 cycles;
-with `-ffp-contract=off` it exhausts the 800-cycle cap [FROM: Phase B
-measurement, Task 5]. The outcome is identical at `-O0` and `-O2` within a mode,
-so this is a rounding sensitivity, not an optimisation artifact: contraction
-changes the last bits of the cost sums and the ties between equal-cost grid
-neighbours, and near the wall-end corner that is enough to change whether the
-guide is trackable.
+At `ROBOT_RADIUS_M = 0.30 m` the wall outcome moved with the contraction mode:
+D*-Lite reached the goal at 492 cycles with contraction on and exhausted the
+800-cycle cap with `-ffp-contract=off` [FROM: Phase B measurement, Task 5]. The
+outcome is identical at `-O0` and `-O2` within a mode, so this is a rounding
+sensitivity, not an optimisation artifact: contraction changes the last bits of
+the cost sums and the ties between equal-cost grid neighbours, and near the
+wall-end corner that is enough to change whether the guide is trackable. That
+history is why the wall is a baseline, not a certification test. At the current
+0.15 m radius the pinned command reaches the goal with D*-Lite in 479 cycles;
+RRT now fails, and both results are recorded above.
 
-That is precisely why `acceptance_sim`, not the wall, is the certification test.
-Its scenarios keep every boolean decision 0.1 m away from its threshold, so it
-passes 3/3 in **both** contraction modes (see the cross-build table below).
+`acceptance_sim` is the scenario that certifies a build. Its scenarios keep every
+boolean decision 0.1 m away from its threshold. At `ROBOT_RADIUS_M = 0.30 m` it
+passed 3/3 in **both** contraction modes (see the cross-build table below); at
+0.15 m the pinned build passes five of six runs, because `box/rrt` now stalls.
 
 The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
@@ -164,23 +167,32 @@ physical distance to every obstacle at or above `ROBOT_RADIUS_M + 0.05` m.
 
 Results at `-O2`:
 
-| Scenario | Planner | Cycles | Min clearance, m |
-| --- | --- | --- | --- |
-| `corridor` | `astar` | 166 | 0.572 |
-| `corridor` | `dstar` | 166 | 0.619 |
-| `corridor` | `rrt` | 163 | 0.684 |
-| `box` | `astar` | 334 | 0.090 |
-| `box` | `dstar` | 344 | 0.090 |
-| `box` | `rrt` | 460 | 0.134 |
+| Scenario | Planner | Cycles | Min clearance, m | `TRACE` hash |
+| --- | --- | --- | --- | --- |
+| `corridor` | `astar` | 166 | 0.722 | `8490641D` |
+| `corridor` | `dstar` | 166 | 0.769 | `8490641D` |
+| `corridor` | `rrt` | 163 | 0.834 | `E5753D37` |
+| `box` | `astar` | 348 | 0.106 | `E6956AF5` |
+| `box` | `dstar` | 361 | 0.165 | `2729E07F` |
+| `box` | `rrt` | 900, `max_cycles` | 0.140 | none printed |
 
 Each run ends with a `TRACE ... hash=` line over the per-cycle status. Compare
 that hash across builds; identical means the same status on every cycle. The
 per-cycle table is printed too, so a divergence can be located by diffing two
 runs.
 
+**Known limitation — RRT at `ROBOT_RADIUS_M = 0.15 m`.** `box/rrt` exhausts the
+900-cycle cap at `(3.405868, 0.290174, -1.055983)` and reports
+`reason=max_cycles`; the pose repeats to the last printed digit over the final
+cycles, so the robot is stalled rather than converging slowly. The scenario
+passed at 0.30 m (`BFA9C2CF`), so the failure appeared with the radius change.
+The wall RRT run fails the same way: 800 cycles, final
+`(5.072732, 1.747071, 1.458074)`. Both are accepted into this baseline and were
+not diagnosed or tuned [FROM: user decision, current task].
+
 **Cross-build rule:** builds must match in `-ffp-contract`, not just in `-O`
 level. `-O0` and `-O2` agree exactly when the contraction mode matches.
-Measured 2026-12-01 on host x86-64:
+Measured 2026-12-01 on host x86-64 at `ROBOT_RADIUS_M = 0.30 m`:
 
 | Build | corridor | box |
 | --- | --- | --- |
@@ -194,9 +206,11 @@ descent that stops a fraction of a millimetre short still leaves the accepted
 plan outside the physical radius. The hard safety gate is unchanged.
 
 `sweep` runs the nominal start pose plus the four ±1 mm corners and requires
-every run to pass. In the pinned build `box/dstar` passes 5/5, `box/astar` 4/5
-and `box/rrt` 3/5; every failure is `reason=max_cycles`, not a clearance
-violation [FROM: Phase B measurement, Task 4]. Those two failures are open.
+every run to pass. At `ROBOT_RADIUS_M = 0.30 m` the pinned build passed
+`box/dstar` 5/5, `box/astar` 4/5 and `box/rrt` 3/5; every failure was
+`reason=max_cycles`, not a clearance violation [FROM: Phase B measurement,
+Task 4]. The sweep was not re-run at 0.15 m. The nominal pose is one of its five
+runs, and `box/rrt` now fails at that pose, so `box/rrt` can no longer reach 5/5.
 
 ## TEB option diagnostic
 

@@ -363,20 +363,23 @@ A run succeeds only when all of the following hold:
 
 The wall harness is a baseline, not a certification test. It sits close enough
 to a boolean decision boundary that contraction of floating-point multiply-adds
-changes the outcome: in the pinned mode A* reaches the goal in 450 cycles and
-RRT in 415, while D*-Lite exhausts the 800-cycle cap 1.49 m short of the goal
-(final 7.021774292, 6.876531124 for a goal at 8.0, 8.0).
+can change the outcome: at `ROBOT_RADIUS_M = 0.30 m` D*-Lite reached the goal in
+492 cycles with contraction on and exhausted the 800-cycle cap with it off. In
+the current configuration (0.15 m radius, pinned contraction) A* reaches the goal
+in 500 cycles, D*-Lite in 479, and RRT exhausts the 800-cycle cap
+(final 5.072731972, 1.747070789 for a goal at 8.0, 8.0).
 
 The certification scenario is `sim/acceptance_sim`: two scenarios constructed so
 that no boolean decision lies within 0.1 m of its threshold.
 
 | Scenario | Planner | Cycles | Min clearance, m |
 |---|---|---|---|
-| `corridor` | A* / D*-Lite / RRT | 166 / 166 / 163 | 0.572 / 0.619 / 0.684 |
-| `box` | A* / D*-Lite / RRT | 338 / 340 / 469 | 0.091 / 0.091 / 0.086 |
+| `corridor` | A* / D*-Lite / RRT | 166 / 166 / 163 | 0.722 / 0.769 / 0.834 |
+| `box` | A* / D*-Lite / RRT | 348 / 361 / 900 (`max_cycles`) | 0.106 / 0.165 / 0.140 |
 
-All six runs pass, and each ends with a status-trace hash that is identical
-across optimisation levels within a contraction mode.
+Five of six runs pass; `box/rrt` stalls at `max_cycles` under the 0.15 m radius
+and is accepted as a known limitation. Each passing run ends with a status-trace
+hash that is identical across optimisation levels within a contraction mode.
 
 The build pins `-ffp-contract=off` on the core interface target, so the host
 build and every consumer linking it inherit one rounding mode
@@ -386,10 +389,10 @@ the acceptance scenarios pass 3/3 in both modes. The ESP32 build compiles the
 sources itself and must pass the same flag on its side.
 
 `acceptance_sim` also has a `sweep` mode that repeats each scenario at the
-nominal start pose and four ±1 mm corners. In the pinned build `box/dstar`
-passes 5/5, `box/astar` 4/5 and `box/rrt` 3/5; every miss is `reason=max_cycles`,
-never a clearance violation, and the two short runs remain open
-[FROM: Phase B measurement, Task 4].
+nominal start pose and four ±1 mm corners. At `ROBOT_RADIUS_M = 0.30 m` the pinned build
+passed `box/dstar` 5/5, `box/astar` 4/5 and `box/rrt` 3/5; every miss was
+`reason=max_cycles`, never a clearance violation [FROM: Phase B measurement,
+Task 4]. The sweep was not re-run at 0.15 m.
 
 Runs are built with `-O2 -Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`;
 compilation and the startup guard pass. Exact commands, hashes and per-cycle

@@ -178,6 +178,10 @@ Neither is a measured speedup, and neither alone proves the budget.
 
 ### Measured TEB cost, host x86-64
 
+> **Note:** The TEB timing measurements in this section were recorded at
+> `ROBOT_RADIUS_M = 0.30 m`. The current configuration uses `0.15 m`, which alters
+> the number of clearance checks and may slightly change the timing profile.
+
 The obstacle term was the bottleneck: 12 cost evaluations per iteration, each
 scanning roughly 200 cells per pose. The map manager now owns an exact Euclidean
 clearance distance field (Felzenszwalb–Huttenlocher) and rebuilds it when the
@@ -301,10 +305,12 @@ Two limits are worth stating plainly:
 - A consumer that passes `-ffp-contract=fast` after linking still overrides it,
   because the last flag wins.
 
-The wall scenario moves with the mode: A* 493 → 450 cycles, and D*-Lite goes
-from success at 492 cycles to out of cycles at 800 [FROM: Phase B measurement,
-Task 5]. The wall is not the acceptance test; all six acceptance runs pass in
-the pinned mode.
+At `ROBOT_RADIUS_M = 0.30 m` the wall scenario moved with the mode: A* 493 → 450
+cycles, and D*-Lite went from success at 492 cycles to out of cycles at 800
+[FROM: Phase B measurement, Task 5]. At the current 0.15 m radius the pinned
+command gives A* 500 cycles, D*-Lite 479 cycles (goal reached) and RRT out of
+cycles at 800 [FROM: Phase B measurement, current task]. The wall is not the
+acceptance test; five of six acceptance runs pass in the pinned mode.
 
 > **Resolved — box / RRT under `-ffp-contract=off`.** With contraction off the
 > RRT tree differs, the guide rounds the block more tightly, and TEB's final
