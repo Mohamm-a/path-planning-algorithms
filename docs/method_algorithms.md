@@ -170,7 +170,7 @@ function plan_astar(start, goal, composed_grid):
 
 - The heuristic is octile distance: the larger axis difference plus `(sqrt(2) − 1)` times the smaller one. It is consistent for these move costs, so the first time the goal is popped gives a shortest path.
 - Every edge is checked with the shared `line_is_clear` boundary above. A* therefore uses the same physical radius as TEB, with no separate cell-disk approximation.
-- `ROBOT_RADIUS_M` is configured as `PH-0018` (0.30 m). The expansion budget is `GlobalPlannerConfig::max_expansions`, which replaces the wall-clock timeout (`PH-0006`, dropped).
+- `ROBOT_RADIUS_M` is configured as `PH-0018` (0.15 m). The expansion budget is `GlobalPlannerConfig::max_expansions`, which replaces the wall-clock timeout (`PH-0006`, dropped).
 
 ### 3c. Line-of-sight smoothing (A*, D*-Lite and RRT)
 
@@ -243,7 +243,7 @@ function plan_dstar(start, goal, grid):
 - D*-Lite adds a small soft clearance preference to each extracted/shortest-
   path step: below 0.45 m measured centre clearance, the step cost grows with
   the deficit. This is path shaping only. It does not change the physical
-  `ROBOT_RADIUS_M = 0.30 m` acceptance check, and it removes the near-equal
+  `ROBOT_RADIUS_M = 0.15 m` acceptance check, and it removes the near-equal
   route choice that differed between `-O0` and `-O2`/FMA builds. The target and
   weight are named constants in `src/global_planner_manager.cpp` and are
   tagged `[ASSUMED]`.

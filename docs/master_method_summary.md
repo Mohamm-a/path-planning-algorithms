@@ -284,7 +284,7 @@ Projection enforces the physical limits before every cost evaluation:
 | Maximum speed | 0.3 m/s |
 | Maximum acceleration | 1.0 m/s² |
 | Maximum steering rate | pi/3 rad/s |
-| Robot radius | 0.30 m |
+| Robot radius | 0.15 m |
 
 Speeds are clamped to the speed box and to an acceleration window around the previous speed. Steering angles are clamped to the steering box and to a rate window around the previous angle. Because projection happens after every candidate step, the optimizer only searches over feasible histories; the output cannot violate the limits even if the unconstrained gradient points outside them.
 
@@ -338,7 +338,7 @@ The 18 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
 | LiDAR yaw | `LIDAR_MOUNT_THETA_RAD` | 0.0 rad |
 | LiDAR maximum range | `LIDAR_MAX_RANGE_M` | 8.0 m |
 | Replan period | `GLOBAL_PLANNER_REPLAN_PERIOD_S` | 0.1 s |
-| Robot radius | `ROBOT_RADIUS_M` | 0.30 m |
+| Robot radius | `ROBOT_RADIUS_M` | 0.15 m |
 | Maximum acceleration | `MAX_ACCEL_MPS2` | 1.0 m/s² |
 | Maximum steering rate | `MAX_STEER_RATE_RADPS` | pi/3 rad/s |
 | Path smoothing margin | `PATH_SMOOTH_MARGIN_M` | 0.0 m |
@@ -352,7 +352,7 @@ The guard is intentionally retained after resolution. The values are no longer m
 
 The architecture is exercised end to end by `sim/wall_sim.cpp`, a two-dimensional closed-loop simulation. A virtual robot moves from a start pose to a goal in a 10 m by 10 m world containing one vertical wall. A virtual LiDAR produces 180 beams over a 180-degree forward span. The plant tracks the commanded next pose exactly, and the encoder, steering, and gyro values for the next cycle are derived from that motion, so the core's odometry reproduces the simulated pose.
 
-The simulation runs at 10 Hz with a 0.1 s control period. It uses the approved physical values: 0.30 m robot radius, 0.05 m map resolution, 0.05 m inflation, 0.3 m/s target speed, and the selected global planner plus TEB. The wall is sensed through the LiDAR rather than loaded into the fixed layer, so the map manager, inflation layer, and global planner all participate.
+The simulation runs at 10 Hz with a 0.1 s control period. It uses the approved physical values: 0.15 m robot radius, 0.05 m map resolution, 0.05 m inflation, 0.3 m/s target speed, and the selected global planner plus TEB. The wall is sensed through the LiDAR rather than loaded into the fixed layer, so the map manager, inflation layer, and global planner all participate.
 
 A run succeeds only when all of the following hold:
 

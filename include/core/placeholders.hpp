@@ -103,9 +103,11 @@
 #endif
 
 // PH-0018: radius of the circle circumscribing the robot footprint. Unit: m.
+// 0.15 m: deliberate reduction; the circle no longer encloses the full chassis
+// body [FROM: user decision, current task].
 // Affects: TEB local planner (obstacle cost and collision check).
 #ifndef ROBOT_RADIUS_M
-#define ROBOT_RADIUS_M 0.30
+#define ROBOT_RADIUS_M 0.15
 #endif
 
 // PH-0019: maximum longitudinal acceleration magnitude. Unit: m/s^2.

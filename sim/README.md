@@ -129,7 +129,7 @@ passes 3/3 in **both** contraction modes (see the cross-build table below).
 The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
 two-cell smoothing allowance, and the soft clearance preference documented in
 `docs/method_algorithms.md`; the physical clearance check remains
-`ROBOT_RADIUS_M = 0.30 m` and the final soft target is 0.45 m. The 12-step TEB
+`ROBOT_RADIUS_M = 0.15 m` and the final soft target is 0.45 m. The 12-step TEB
 preview is long enough to see past the wall-end corner that caused `NoPath` at
 10 steps. TEB caps the effective horizon at 10 when the incoming guide has
 fewer waypoints than the configured horizon; this keeps short RRT guides from
