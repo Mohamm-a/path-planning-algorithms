@@ -91,8 +91,11 @@ enum class Status {
 
 // Why the output carries its status [FROM: user approval, current task].
 // Reason is diagnostic only: it never changes the control decision. None is
-// the normal value for Valid, except that a Valid cycle running on the previous
-// guide while a bounded planner search resumes reports PlannerBudgetExhausted.
+// the normal value for Valid. A Valid cycle may carry MeasuredSpeedClamped
+// (the measured speed was saturated to the command box), RecoveryReverse or
+// RecoveryForward (the Core recovery supervisor is executing an arc), or
+// PlannerBudgetExhausted (the cycle runs on the previous guide while a bounded
+// search resumes).
 enum class Reason : std::uint8_t {
     None = 0,
     NotInitialized,        // step() before a Valid initialize()
@@ -133,9 +136,12 @@ enum class Reason : std::uint8_t {
     ConfigMutated,         // the copied configuration changed after construction
     RecoveryConfigInvalid, // recovery configuration is unusable
     RecoveryReverse,       // Valid cycle executing the reverse recovery arc
-    RecoveryBlocked,       // no safe reverse arc exists
+    RecoveryBlocked,       // no safe recovery arc exists
     RecoveryExhausted,     // recovery attempts are exhausted
     NoProgress,            // Valid zero-speed plan without pose progress
+    MeasuredSpeedClamped,  // Valid: measured speed saturated to the command box
+    GoalApproachInfeasible,  // NoPath: no forward end connector exists
+    RecoveryForward,       // Valid cycle executing the forward recovery arc
 };
 
 // One immutable control-cycle snapshot [FROM: AGENTS.md section 2].

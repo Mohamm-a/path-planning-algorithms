@@ -360,9 +360,10 @@ std::uint32_t config_fingerprint(const teb::TebConfig& t,
     return h;
 }
 
-// One bounded reverse arc candidate. `distance` is how far the arc is clear;
-// the controller executes at most reverse_distance_m of it.
-struct ReverseArc {
+// One bounded recovery arc candidate. `distance` is how far the arc is clear;
+// the controller executes at most reverse_distance_m of it. The same type is
+// used for the reverse and the forward phase of a three-point turn.
+struct RecoveryArc {
     real steer;
     real distance;
     real min_clearance;
@@ -391,10 +392,10 @@ bool reverse_pose_clear(const map::GridMap& map, const Footprint& body,
     return true;
 }
 
-bool simulate_reverse(const map::GridMap& map, const Footprint& body,
-                      Pose2D start, real steer, real speed, double dt,
-                      real max_distance, real required_clearance,
-                      ReverseArc& arc) {
+bool simulate_recovery_arc(const map::GridMap& map, const Footprint& body,
+                           Pose2D start, real steer, real speed, double dt,
+                           real max_distance, real required_clearance,
+                           bool forward, RecoveryArc& arc) {
     if (!std::isfinite(speed) || speed <= real(0) ||
         !std::isfinite(max_distance) || max_distance <= real(0) ||
         !std::isfinite(dt) || dt <= 0.0) {
@@ -410,7 +411,7 @@ bool simulate_reverse(const map::GridMap& map, const Footprint& body,
     real travelled = real(0);
     real worst = std::numeric_limits<real>::infinity();
     for (std::size_t i = 0; i < max_steps && travelled < max_distance; ++i) {
-        const real v = -speed;
+        const real v = forward ? speed : -speed;
         const Pose2D next{
             pose.x + v * std::cos(pose.theta) * static_cast<real>(dt),
             pose.y + v * std::sin(pose.theta) * static_cast<real>(dt),
@@ -431,12 +432,13 @@ bool simulate_reverse(const map::GridMap& map, const Footprint& body,
     if (travelled < step_distance) {
         return false;
     }
-    arc = ReverseArc{steer, std::min(travelled, max_distance), worst, pose};
+    arc = RecoveryArc{steer, std::min(travelled, max_distance), worst, pose};
     return true;
 }
 
-Pose2D reverse_step_pose(Pose2D pose, real steer, real speed, double dt) {
-    const real v = -speed;
+Pose2D recovery_step_pose(Pose2D pose, real steer, real speed, double dt,
+                          bool forward) {
+    const real v = forward ? speed : -speed;
     return Pose2D{
         pose.x + v * std::cos(pose.theta) * static_cast<real>(dt),
         pose.y + v * std::sin(pose.theta) * static_cast<real>(dt),
@@ -465,7 +467,15 @@ enum class RecoveryState {
     Confirm,
     Reverse,
     Settle,
+    Forward,
     Exhausted,
+};
+
+// BackOut is the existing single reverse arc. TurnAround is the bounded
+// reverse+forward pair used when the guide has no forward-feasible approach.
+enum class RecoveryMode {
+    BackOut,
+    TurnAround,
 };
 
 }  // namespace
@@ -532,14 +542,22 @@ struct Core::Impl {
     bool have_last_planning_goal = false;
     double exact_goal_valid_since = 0.0;
 
-    // Bounded reverse recovery [FROM: user approval, current task].
+    // Bounded recovery [FROM: user approval, current task; forward phase FROM:
+    // floor feedback, Item 17].
     RecoveryState recovery_state = RecoveryState::Idle;
+    RecoveryMode recovery_mode = RecoveryMode::BackOut;
     double blocked_since = 0.0;
     std::size_t recovery_attempts = 0;
     real reverse_remaining_m = 0.0F;
     real reverse_steer = 0.0F;
+    real forward_remaining_m = 0.0F;
+    real forward_steer = 0.0F;
+    bool forward_pending = false;
     std::size_t settle_remaining = 0;
     std::uint64_t exhausted_generation = 0;
+    // True while the goal is inside one turning diameter; entering the zone
+    // forces one replan so the end-connector sees the current heading.
+    bool approach_zone = false;
 
     teb::TebLocalPlanner teb_stage;
     odometry::EncoderGyroOdometry odometry_stage;
@@ -655,10 +673,14 @@ Output Core::step(const InputSnapshot& snapshot) {
     const std::uint64_t generation = m.map_manager.map_generation();
     const auto reset_recovery = [&m]() {
         m.recovery_state = RecoveryState::Idle;
+        m.recovery_mode = RecoveryMode::BackOut;
         m.blocked_since = 0.0;
         m.recovery_attempts = 0;
         m.reverse_remaining_m = real(0);
         m.reverse_steer = real(0);
+        m.forward_remaining_m = real(0);
+        m.forward_steer = real(0);
+        m.forward_pending = false;
         m.settle_remaining = 0;
     };
     const auto reset_goal_resolution = [&m]() {
@@ -666,6 +688,7 @@ Output Core::step(const InputSnapshot& snapshot) {
         m.have_resolved_goal = false;
         m.resolved_is_snap = false;
         m.exact_goal_valid_since = 0.0;
+        m.approach_zone = false;
     };
 
     const real goal_dx = snapshot.goal.x - snapshot.pose.x;
@@ -741,7 +764,10 @@ Output Core::step(const InputSnapshot& snapshot) {
             if (planning_changed) {
                 m.cache.valid = false;
                 m.plan_suspended = false;
-                reset_recovery();
+                // A snap-to-exact refinement is the same requested goal. Do
+                // not abort an in-flight reverse/forward pair for it; the
+                // cache invalidation is enough to replan after the pair
+                // [FROM: goal_abeam trace, current task].
             }
             m.last_planning_goal = planning_goal;
             m.have_last_planning_goal = true;
@@ -752,6 +778,24 @@ Output Core::step(const InputSnapshot& snapshot) {
         m.plan_suspended = false;
         reset_recovery();
     }
+
+    // Entering the turning-diameter zone forces one replan, so the guide's
+    // end-connector is evaluated with the heading the car actually has. The
+    // flag prevents a replan on every cycle spent inside the zone.
+    bool in_approach_zone = false;
+    if (!no_goal && !at_goal &&
+        std::isfinite(m.planner_config.min_turn_radius_m) &&
+        m.planner_config.min_turn_radius_m > real(0)) {
+        const real dx = planning_goal.x - snapshot.pose.x;
+        const real dy = planning_goal.y - snapshot.pose.y;
+        const real trigger = real(2) * m.planner_config.min_turn_radius_m;
+        in_approach_zone = dx * dx + dy * dy <= trigger * trigger;
+    }
+    if (in_approach_zone && !m.approach_zone) {
+        m.cache.valid = false;
+        m.plan_suspended = false;
+    }
+    m.approach_zone = in_approach_zone;
 
     // Recovery runs before the global planner: it needs only the map and the
     // current pose, and it must not wait for a guide that is already blocked.
@@ -771,13 +815,14 @@ Output Core::step(const InputSnapshot& snapshot) {
                 m.recovery_state = RecoveryState::Settle;
                 m.settle_remaining = m.recovery_config.settle_cycles;
             } else {
-                const Pose2D next = reverse_step_pose(
-                    snapshot.pose, m.reverse_steer, speed, snapshot.dt);
+                const Pose2D next = recovery_step_pose(
+                    snapshot.pose, m.reverse_steer, speed, snapshot.dt, false);
                 const Footprint body = make_footprint();
                 if (!reverse_pose_clear(costmap, body, next,
                                         m.recovery_config.min_reverse_clearance_m)) {
                     m.recovery_state = RecoveryState::Settle;
                     m.settle_remaining = m.recovery_config.settle_cycles;
+                    m.forward_pending = false;
                 } else {
                     m.reverse_remaining_m -= speed * static_cast<real>(snapshot.dt);
                     if (m.reverse_remaining_m <= real(0)) {
@@ -792,12 +837,59 @@ Output Core::step(const InputSnapshot& snapshot) {
                 }
             }
         }
+        if (m.recovery_state == RecoveryState::Forward) {
+            const real speed = static_cast<real>(MIN_SPEED_MPS);
+            if (m.forward_remaining_m <= real(0)) {
+                m.recovery_state = RecoveryState::Settle;
+                m.settle_remaining = m.recovery_config.settle_cycles;
+                m.forward_pending = false;
+            } else {
+                const Pose2D next = recovery_step_pose(
+                    snapshot.pose, m.forward_steer, speed, snapshot.dt, true);
+                const Footprint body = make_footprint();
+                if (!reverse_pose_clear(costmap, body, next,
+                                        m.recovery_config.min_reverse_clearance_m)) {
+                    m.recovery_state = RecoveryState::Settle;
+                    m.settle_remaining = m.recovery_config.settle_cycles;
+                    m.forward_pending = false;
+                } else {
+                    m.forward_remaining_m -= speed * static_cast<real>(snapshot.dt);
+                    if (m.forward_remaining_m <= real(0)) {
+                        m.recovery_state = RecoveryState::Settle;
+                        m.settle_remaining = m.recovery_config.settle_cycles;
+                        m.forward_pending = false;
+                    }
+                    Output out = motion_output(snapshot, next, speed,
+                                               m.forward_steer, Status::Valid,
+                                               Reason::RecoveryForward);
+                    out.next_pose.theta = wrap_angle(out.next_pose.theta);
+                    return out;
+                }
+            }
+        }
         if (m.recovery_state == RecoveryState::Settle) {
             if (m.settle_remaining > 0) {
                 --m.settle_remaining;
+                // After the forward arc the settle belongs to the forward
+                // phase; before it, the turn pair is still in its reverse
+                // phase. A blocked forward keeps the reverse label because the
+                // forward distance was not consumed.
+                const bool after_forward =
+                    m.recovery_mode == RecoveryMode::TurnAround &&
+                    !m.forward_pending && m.forward_remaining_m <= real(0);
+                Output out = motion_output(
+                    snapshot, snapshot.pose, real(0), real(0), Status::Valid,
+                    after_forward ? Reason::RecoveryForward
+                                  : Reason::RecoveryReverse);
+                out.next_pose.theta = wrap_angle(out.next_pose.theta);
+                return out;
+            }
+            if (m.forward_pending && m.recovery_mode == RecoveryMode::TurnAround) {
+                m.forward_pending = false;
+                m.recovery_state = RecoveryState::Forward;
                 Output out = motion_output(snapshot, snapshot.pose, real(0),
                                            real(0), Status::Valid,
-                                           Reason::RecoveryReverse);
+                                           Reason::RecoveryForward);
                 out.next_pose.theta = wrap_angle(out.next_pose.theta);
                 return out;
             }
@@ -834,11 +926,36 @@ Output Core::step(const InputSnapshot& snapshot) {
                 global_planner::needs_replan(m.cache, planning_goal,
                                              generation, snapshot.timestamp)) {
                 const Point2D start{snapshot.pose.x, snapshot.pose.y};
-                const global_planner::GlobalGuide next =
+                global_planner::GlobalGuide next =
                     m.planners[idx]->plan(start, planning_goal,
                                           m.map_manager.composed(), generation,
                                           m.planner_config, m.workspace,
                                           m.waypoints);
+                // The end-connector depends on the car's heading, so it is
+                // evaluated here with the plan-time pose. The planner API and
+                // the host contract are unchanged [FROM: Phase A approval,
+                // current task].
+                if (next.status == Status::Valid) {
+                    const global_planner::GoalApproachStatus approach =
+                        global_planner::shape_goal_approach(
+                            snapshot.pose, planning_goal,
+                            m.map_manager.composed(), m.planner_config,
+                            m.waypoints, next);
+                    if (approach ==
+                        global_planner::GoalApproachStatus::BufferTooSmall) {
+                        next.status = Status::Fault;
+                        next.reason = Reason::BufferInvalid;
+                        next.waypoints =
+                            global_planner::PointView{nullptr, 0};
+                    } else if (approach ==
+                                   global_planner::GoalApproachStatus::Infeasible &&
+                               in_approach_zone) {
+                        next.status = Status::NoPath;
+                        next.reason = Reason::GoalApproachInfeasible;
+                        next.waypoints =
+                            global_planner::PointView{nullptr, 0};
+                    }
+                }
                 // Degraded mode: a suspended search keeps the previous guide,
                 // but only while the request it was planned for is unchanged.
                 // A new goal or a new map propagates the timeout instead of
@@ -886,7 +1003,7 @@ Output Core::step(const InputSnapshot& snapshot) {
     }
 
     if (!no_goal && !at_goal && m.teb_config.target_speed > real(0)) {
-        const auto attempt_reverse = [&]() -> Reason {
+        const auto begin_back_out = [&]() -> Reason {
             if (m.recovery_attempts >= m.recovery_config.max_attempts) {
                 m.recovery_state = RecoveryState::Exhausted;
                 m.exhausted_generation = generation;
@@ -897,15 +1014,16 @@ Output Core::step(const InputSnapshot& snapshot) {
             const std::array<real, 5> candidates{{
                 static_cast<real>(MAX_STEER_RAD), -static_cast<real>(MAX_STEER_RAD),
                 half, -half, real(0)}};
-            ReverseArc best{};
+            RecoveryArc best{};
             bool found = false;
             for (const real steer : candidates) {
-                ReverseArc arc{};
-                if (!simulate_reverse(
+                RecoveryArc arc{};
+                if (!simulate_recovery_arc(
                         costmap, body, snapshot.pose, steer,
                         m.recovery_config.reverse_speed_mps, snapshot.dt,
                         m.recovery_config.reverse_distance_m,
-                        m.recovery_config.min_reverse_clearance_m, arc)) {
+                        m.recovery_config.min_reverse_clearance_m, false,
+                        arc)) {
                     continue;
                 }
                 if (!found || arc.distance > best.distance + real(1e-5) ||
@@ -920,13 +1038,111 @@ Output Core::step(const InputSnapshot& snapshot) {
                 m.exhausted_generation = generation;
                 return Reason::RecoveryBlocked;
             }
+            m.recovery_mode = RecoveryMode::BackOut;
             m.reverse_steer = best.steer;
             m.reverse_remaining_m = best.distance;
+            m.forward_steer = real(0);
+            m.forward_remaining_m = real(0);
+            m.forward_pending = false;
             m.recovery_state = RecoveryState::Reverse;
             ++m.recovery_attempts;
             m.cache.valid = false;
             m.plan_suspended = false;
             return Reason::None;
+        };
+
+        // A three-point turn: reverse at one lock, settle, then drive forward at
+        // the opposite lock. The pair is scored by the resulting goal distance
+        // plus the arc length needed to correct the remaining heading error, so
+        // a reverse that merely backs away is rejected. If no pair improves on
+        // the current pose, the existing single-arc back-out is kept
+        // [FROM: Phase A approval, current task].
+        const auto begin_turn = [&]() -> Reason {
+            if (m.recovery_attempts >= m.recovery_config.max_attempts) {
+                m.recovery_state = RecoveryState::Exhausted;
+                m.exhausted_generation = generation;
+                return Reason::RecoveryExhausted;
+            }
+            const real radius = m.planner_config.min_turn_radius_m;
+            if (!std::isfinite(radius) || !(radius > real(0))) {
+                return begin_back_out();
+            }
+            const Footprint body = make_footprint();
+            const real half = static_cast<real>(MAX_STEER_RAD) / real(2);
+            const std::array<real, 5> reverse_steers{{
+                static_cast<real>(MAX_STEER_RAD), -static_cast<real>(MAX_STEER_RAD),
+                half, -half, real(0)}};
+            const real reverse_speed = m.recovery_config.reverse_speed_mps;
+            const real forward_speed = static_cast<real>(MIN_SPEED_MPS);
+            const real max_distance = m.recovery_config.reverse_distance_m;
+            const real clearance = m.recovery_config.min_reverse_clearance_m;
+
+            const real start_dx = snapshot.goal.x - snapshot.pose.x;
+            const real start_dy = snapshot.goal.y - snapshot.pose.y;
+            const real start_distance = std::hypot(start_dx, start_dy);
+            const real start_heading = std::atan2(start_dy, start_dx);
+            const real start_score =
+                start_distance +
+                radius * std::fabs(wrap_angle(start_heading - snapshot.pose.theta));
+
+            bool found = false;
+            RecoveryArc best_reverse{};
+            RecoveryArc best_forward{};
+            real best_score = std::numeric_limits<real>::infinity();
+            real best_clearance = -std::numeric_limits<real>::infinity();
+            for (const real reverse_steer : reverse_steers) {
+                RecoveryArc reverse{};
+                if (!simulate_recovery_arc(
+                        costmap, body, snapshot.pose, reverse_steer,
+                        reverse_speed, snapshot.dt, max_distance, clearance,
+                        false, reverse)) {
+                    continue;
+                }
+                const std::array<real, 3> forward_steers{{
+                    -reverse_steer, -reverse_steer / real(2), real(0)}};
+                for (const real forward_steer : forward_steers) {
+                    RecoveryArc forward{};
+                    if (!simulate_recovery_arc(
+                            costmap, body, reverse.end, forward_steer,
+                            forward_speed, snapshot.dt, max_distance, clearance,
+                            true, forward)) {
+                        continue;
+                    }
+                    const real dx = snapshot.goal.x - forward.end.x;
+                    const real dy = snapshot.goal.y - forward.end.y;
+                    const real distance = std::hypot(dx, dy);
+                    const real heading = std::atan2(dy, dx);
+                    const real score =
+                        distance + radius * std::fabs(wrap_angle(
+                                                  heading - forward.end.theta));
+                    const real pair_clearance =
+                        std::min(reverse.min_clearance, forward.min_clearance);
+                    if (!found || score < best_score - real(1e-5) ||
+                        (std::fabs(score - best_score) <= real(1e-5) &&
+                         pair_clearance > best_clearance)) {
+                        best_reverse = reverse;
+                        best_forward = forward;
+                        best_score = score;
+                        best_clearance = pair_clearance;
+                        found = true;
+                    }
+                }
+            }
+            if (found &&
+                best_score < start_score - m.recovery_config.progress_epsilon_m) {
+                m.recovery_mode = RecoveryMode::TurnAround;
+                m.reverse_steer = best_reverse.steer;
+                m.reverse_remaining_m = best_reverse.distance;
+                m.forward_steer = best_forward.steer;
+                m.forward_remaining_m = best_forward.distance;
+                m.forward_pending = true;
+                m.recovery_state = RecoveryState::Reverse;
+                ++m.recovery_attempts;
+                m.cache.valid = false;
+                m.plan_suspended = false;
+                return Reason::None;
+            }
+            return begin_back_out();
         };
 
         if (out.status == Status::Valid) {
@@ -941,6 +1157,7 @@ Output Core::step(const InputSnapshot& snapshot) {
                 if (m.recovery_state == RecoveryState::Idle) {
                     m.recovery_state = RecoveryState::Confirm;
                     m.blocked_since = snapshot.timestamp;
+                    m.recovery_mode = RecoveryMode::BackOut;
                 }
                 if (m.recovery_state == RecoveryState::Confirm) {
                     if (!(snapshot.timestamp >= m.blocked_since)) {
@@ -948,7 +1165,7 @@ Output Core::step(const InputSnapshot& snapshot) {
                     }
                     if (snapshot.timestamp - m.blocked_since >=
                         m.recovery_config.trigger_time_s) {
-                        const Reason recovery_reason = attempt_reverse();
+                        const Reason recovery_reason = begin_back_out();
                         if (recovery_reason == Reason::RecoveryBlocked) {
                             out = fault_output(snapshot, Status::NoPath,
                                                Reason::RecoveryBlocked);
@@ -963,10 +1180,21 @@ Output Core::step(const InputSnapshot& snapshot) {
                 }
             }
         } else if (out.status == Status::NoPath &&
-                   plan.reason == Reason::LocalPlanBlocked) {
+                   (plan.reason == Reason::LocalPlanBlocked ||
+                    plan.reason == Reason::GoalApproachInfeasible)) {
             if (m.recovery_state == RecoveryState::Idle) {
                 m.recovery_state = RecoveryState::Confirm;
                 m.blocked_since = snapshot.timestamp;
+                // A local block inside the turning-diameter zone is the same
+                // geometric problem as an infeasible end connector: the car is
+                // too close to the goal to finish with a forward arc. Try the
+                // turn pair; begin_turn falls back to the single back-out when
+                // no pair improves [FROM: goal_abeam trace, current task].
+                m.recovery_mode =
+                    plan.reason == Reason::GoalApproachInfeasible ||
+                            in_approach_zone
+                        ? RecoveryMode::TurnAround
+                        : RecoveryMode::BackOut;
             }
             if (m.recovery_state == RecoveryState::Confirm) {
                 if (!(snapshot.timestamp >= m.blocked_since)) {
@@ -974,14 +1202,35 @@ Output Core::step(const InputSnapshot& snapshot) {
                 }
                 if (snapshot.timestamp - m.blocked_since >=
                     m.recovery_config.trigger_time_s) {
-                    const Reason recovery_reason = attempt_reverse();
+                    const Reason recovery_reason =
+                        m.recovery_mode == RecoveryMode::TurnAround
+                            ? begin_turn()
+                            : begin_back_out();
                     if (recovery_reason == Reason::RecoveryBlocked) {
                         out = fault_output(snapshot, Status::NoPath,
                                            Reason::RecoveryBlocked);
                     } else if (recovery_reason == Reason::RecoveryExhausted) {
                         out = fault_output(snapshot, Status::NoPath,
                                            Reason::RecoveryExhausted);
+                    } else if (out.status != Status::Valid) {
+                        // The recovery command starts on the next cycle. Emit a
+                        // Valid zero-velocity transition now so the host never
+                        // sees the transient NoPath that armed it.
+                        out = motion_output(
+                            snapshot, snapshot.pose, real(0), real(0),
+                            Status::Valid, Reason::RecoveryReverse);
+                        out.next_pose.theta =
+                            wrap_angle(out.next_pose.theta);
                     }
+                }
+                if (out.status != Status::Valid) {
+                    // Hold during the confirmation window instead of exporting
+                    // a transient NoPath. Recovery is armed and will produce a
+                    // motion command as soon as the window closes.
+                    out = motion_output(snapshot, snapshot.pose, real(0),
+                                        real(0), Status::Valid,
+                                        Reason::NoProgress);
+                    out.next_pose.theta = wrap_angle(out.next_pose.theta);
                 }
             }
         } else if (out.status != Status::Valid) {

@@ -87,8 +87,9 @@ so the wall run exercises unknown-space traversal as well as obstacle tracking.
 `sim/acceptance_sim.cpp` is the certification run. It uses the same ideal plant
 and requires every cycle to be `Valid`, the goal to be reached inside the cycle
 cap, and the 3-circle body to keep at least `kClearanceMargin` (0.05 m) from
-every obstacle. A negative command or `Reason::RecoveryReverse` in a nominal run
-is a failure.
+every obstacle. A negative command, `Reason::RecoveryReverse` or
+`Reason::RecoveryForward` in a nominal run is a failure; `goal_abeam` is the one
+intentional recovery scenario and must produce both phases.
 
 | Scenario | Geometry | What it exercises |
 |---|---|---|
@@ -96,16 +97,24 @@ is a failure.
 | `box` | 8 m × 8 m room, 1.2 m block on the diagonal | Detour around a block |
 | `box_path` | 6 m × 4 m room, 0.8 m block directly on the start-goal line | Box-in-path detour with 1.6 m side gaps |
 | `goal_near` | 5 m × 5 m room, goal 0.20 m from an inflated block side | Goal snapping; original goal remains the GoalReached target |
+| `goal_abeam` | 1.45 m corridor, goal 0.32 m behind-left, 129 degrees off heading | Forward connector infeasible; reverse+forward turn-around |
 
 Nominal results with the approved values (`-O2`, `-ffp-contract=off`):
 
 | Scenario | A* | D*-Lite | RRT |
 |---|---|---|---|
 | `corridor` | pass, 162 cycles, hash `C2C2AC4D` | pass, 162, `C2C2AC4D` | pass, 162, `C2C2AC4D` |
-| `box` | pass, 296, `E8C3BBE5` | pass, 295, `D4F797A7` | pass, 332, `925793B5` |
-| `box_path` | pass, 153, `B2302DBF` | pass, 151, `3764D1E7` | pass, 170, `9B35C8ED` |
+| `box` | pass, 296, `E8C3BBE5` | pass, 295, `D4F797A7` | pass, 331, `598E8297` |
+| `box_path` | pass, 152, `1AB66EA5` | pass, 151, `3764D1E7` | pass, 170, `9B35C8ED` |
 | `goal_near` | pass, 79, `68A45907` | pass, 79, `68A45907` | pass, 83, `E206A277` |
+| `goal_abeam` | pass, 77, `AD4769EF` | pass, 77, `AD4769EF` | pass, 77, `AD4769EF` |
 
-The wall baseline is not an acceptance test: it flips on sub-ULP differences.
-With the current code it succeeds for all three planners (A* 381 cycles,
-D*-Lite 376, RRT 386), but those counts are recorded, not certified.
+The `box`/RRT and `box_path`/A* hashes moved because the R12 measured-speed
+clamp now saturates a finite overspeed before TEB; all runs still pass. The wall
+baseline is not an acceptance test: it flips on sub-ULP differences. With the
+current code it succeeds for all three planners (A* 381 cycles, D*-Lite 376,
+RRT 459), but those counts are recorded, not certified. The RRT count moved from
+the pre-clamp 386 for the same reason.
+
+The regression harness adds R12 (clamp), R13 (reverse+forward pair) and R14
+(connector `NotNeeded`/`Rewritten`/`BufferTooSmall`/`Infeasible`); all pass.

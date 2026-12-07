@@ -255,7 +255,7 @@
     <tr>
       <td class="id">PH-0030</td>
       <td class="var">MAX_REVERSE_SPEED_MPS</td>
-      <td>Maximum reverse speed used only by the bounded Core recovery supervisor; <em>[TODO: measure from CAD/motor]</em></td>
+      <td>Maximum reverse speed used by the single back-out and by the reverse phase of the turn-around; the forward phase uses <code>MIN_SPEED_MPS</code>. <em>[TODO: measure from CAD/motor]</em></td>
       <td>meters per second (m/s)</td>
       <td class="value">0.10 (provisional)</td>
     </tr>
@@ -289,6 +289,16 @@
     </tr>
   </tbody>
 </table>
+
+<p>
+  The abeam-goal connector and the reverse+forward turn-around reuse existing
+  values (<code>min_turn_radius_m</code>, <code>guide_clearance_m</code>,
+  <code>PATH_SMOOTH_MARGIN_M</code>, <code>reverse_speed_mps</code>,
+  <code>reverse_distance_m</code>, <code>settle_cycles</code>,
+  <code>max_attempts</code> and <code>MIN_SPEED_MPS</code>); they add no
+  placeholder or configuration field. <code>PH-0030</code> remains
+  <strong>OPEN</strong>.
+</p>
 
 </body>
 </html>

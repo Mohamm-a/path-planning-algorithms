@@ -485,6 +485,180 @@ int test_goal_snap() {
     return ok ? 0 : 1;
 }
 
+// Shared 1.45 m-wide corridor (0.3 .. 1.75 m in x, 0.3 .. 2.85 m in y) used by
+// the connector and turn-pair cases. The width fits the car but not a full
+// turning circle, so a forward-only end connector is blocked.
+void make_corridor(Fixture& f) {
+    constexpr std::size_t x0 = 6;   // 0.30 m
+    constexpr std::size_t x1 = 35;  // 1.75 m
+    constexpr std::size_t y0 = 6;   // 0.30 m
+    constexpr std::size_t y1 = 57;  // 2.85 m
+    for (std::size_t y = 0; y < kN; ++y) {
+        for (std::size_t x = 0; x < kN; ++x) {
+            if (x < x0 || x > x1 || y < y0 || y > y1) {
+                f.fixed[y * kN + x] = map::CellState::Occupied;
+            }
+        }
+    }
+}
+
+// R12: a finite measured speed outside the box is saturated, not faulted; the
+// command stays inside the same box and the reason names the saturation. A
+// non-finite speed still faults at the odometry stage.
+int test_measured_speed_clamp() {
+    Fixture f;
+    Core core = f.make();
+    if (core.initialize() != Status::Valid) {
+        std::printf("R12 initialize failed\n");
+        return 1;
+    }
+    constexpr real kRpmToRadPerS =
+        static_cast<real>(6.283185307179586) / real(60);
+    const Point2D goal{3.0f, 2.0f};
+    const Pose2D pose{2.0f, 2.0f, 0.0f};
+    InputSnapshot s = snapshot(1.0, pose, goal, true);
+    s.encoder_rpm =
+        real(2) * static_cast<real>(MAX_SPEED_MPS) /
+        (kRpmToRadPerS * static_cast<real>(WHEEL_RADIUS_M));
+    Output out = core.step(s);
+    const Status clamp_status = out.status;
+    const Reason clamp_reason = out.reason;
+    const real clamp_v = out.v_cmd;
+    const bool clamped =
+        clamp_status == Status::Valid &&
+        clamp_reason == Reason::MeasuredSpeedClamped &&
+        clamp_v <= static_cast<real>(MAX_SPEED_MPS) + real(1e-6) &&
+        clamp_v >= -static_cast<real>(MAX_REVERSE_SPEED_MPS) - real(1e-6);
+
+    s = snapshot(1.2, pose, goal, false);
+    s.encoder_rpm = std::numeric_limits<real>::quiet_NaN();
+    out = core.step(s);
+    const bool nan_fault = out.status == Status::Fault &&
+                           std::isnan(out.next_pose.x) &&
+                           std::isnan(out.v_cmd);
+    std::printf(
+        "R12 clamp=%d status=%d reason=%d v=%.3f nan_fault=%d ok=%d\n",
+        clamped ? 1 : 0, static_cast<int>(clamp_status),
+        static_cast<int>(clamp_reason), static_cast<double>(clamp_v),
+        nan_fault ? 1 : 0, clamped && nan_fault ? 1 : 0);
+    return clamped && nan_fault ? 0 : 1;
+}
+
+// R13: in the narrow corridor, start close to a goal that is abeam and behind.
+// The forward connector is infeasible, so recovery must execute a reverse
+// phase followed by a forward phase and reduce the goal distance. This is the
+// state-machine counterpart to the goal_abeam acceptance scenario.
+int test_turn_pair() {
+    Fixture f;
+    make_corridor(f);
+    Core core = f.make(kHorizon, nullptr, nullptr, 10000, 0.01);
+    if (core.initialize() != Status::Valid) {
+        std::printf("R13 initialize failed\n");
+        return 1;
+    }
+    const Point2D goal{0.75f, 0.8f};
+    Pose2D pose{1.0f, 1.0f, 1.5707963f};
+    const real start_distance =
+        std::hypot(goal.x - pose.x, goal.y - pose.y);
+    real best_distance = start_distance;
+    bool reversed = false;
+    bool forwarded = false;
+    bool bad_status = false;
+    for (int k = 0; k < 240; ++k) {
+        const Output out =
+            core.step(snapshot(1.0 + 0.1 * static_cast<double>(k), pose, goal,
+                               k == 0));
+        if (out.status != Status::Valid) {
+            bad_status = true;
+            break;
+        }
+        if (out.reason == Reason::RecoveryReverse && out.v_cmd < real(0)) {
+            reversed = true;
+        }
+        if (out.reason == Reason::RecoveryForward && out.v_cmd > real(0)) {
+            forwarded = true;
+        }
+        pose = out.next_pose;
+        best_distance = std::min(
+            best_distance, std::hypot(goal.x - pose.x, goal.y - pose.y));
+        if (best_distance <= static_cast<real>(GOAL_TOLERANCE_M)) {
+            break;
+        }
+    }
+    const bool ok = reversed && forwarded && !bad_status &&
+                    best_distance < start_distance - real(0.05);
+    std::printf(
+        "R13 turn reverse=%d forward=%d status_bad=%d start=%.3f best=%.3f ok=%d\n",
+        reversed ? 1 : 0, forwarded ? 1 : 0, bad_status ? 1 : 0,
+        static_cast<double>(start_distance),
+        static_cast<double>(best_distance), ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+// R14: the end-connector is skipped when the goal is ahead, rewritten around a
+// pose with more than a quarter turn of heading error, refuses to truncate a
+// connector that does not fit, and reports Infeasible in the narrow corridor.
+int test_goal_connector() {
+    Fixture f;
+    const global_planner::GlobalPlannerConfig pc = f.planner_config();
+    const map::GridMap grid{Point2D{0, 0}, kN, kN, f.fixed.data()};
+    const Point2D goal{3.0f, 2.0f};
+    f.waypoints[0] = Point2D{2.0f, 2.0f};
+    f.waypoints[1] = Point2D{2.5f, 2.0f};
+    f.waypoints[2] = goal;
+    global_planner::GlobalGuide guide{};
+    guide.status = Status::Valid;
+    guide.reason = Reason::None;
+    guide.waypoints = global_planner::PointView{f.waypoints.data(), 3};
+    global_planner::WaypointBuffer buffer{f.waypoints.data(), f.waypoints.size()};
+    const global_planner::GoalApproachStatus ahead =
+        global_planner::shape_goal_approach(
+            Pose2D{2.0f, 2.0f, 0.0f}, goal, grid, pc, buffer, guide);
+
+    guide.waypoints = global_planner::PointView{f.waypoints.data(), 3};
+    const global_planner::GoalApproachStatus rewritten =
+        global_planner::shape_goal_approach(
+            Pose2D{2.0f, 2.0f, 2.0f}, goal, grid, pc, buffer, guide);
+    const bool rewrote =
+        rewritten == global_planner::GoalApproachStatus::Rewritten &&
+        guide.waypoints.count >= 2 &&
+        guide.waypoints.data[guide.waypoints.count - 1].x == goal.x &&
+        guide.waypoints.data[guide.waypoints.count - 1].y == goal.y;
+
+    guide.waypoints = global_planner::PointView{f.waypoints.data(), 3};
+    global_planner::WaypointBuffer small{f.waypoints.data(), 2};
+    const global_planner::GoalApproachStatus too_small =
+        global_planner::shape_goal_approach(
+            Pose2D{2.0f, 2.0f, 2.0f}, goal, grid, pc, small, guide);
+    const bool buffered =
+        too_small == global_planner::GoalApproachStatus::BufferTooSmall;
+
+    Fixture c;
+    make_corridor(c);
+    const map::GridMap corridor{Point2D{0, 0}, kN, kN, c.fixed.data()};
+    c.waypoints[0] = Point2D{1.0f, 1.0f};
+    c.waypoints[1] = Point2D{0.75f, 0.8f};
+    global_planner::GlobalGuide blocked{};
+    blocked.status = Status::Valid;
+    blocked.reason = Reason::None;
+    blocked.waypoints = global_planner::PointView{c.waypoints.data(), 2};
+    global_planner::WaypointBuffer blocked_buffer{c.waypoints.data(),
+                                                c.waypoints.size()};
+    const global_planner::GoalApproachStatus infeasible =
+        global_planner::shape_goal_approach(
+            Pose2D{1.0f, 1.0f, 1.5707963f}, Point2D{0.75f, 0.8f}, corridor,
+            pc, blocked_buffer, blocked);
+    const bool no_forward =
+        infeasible == global_planner::GoalApproachStatus::Infeasible &&
+        ahead == global_planner::GoalApproachStatus::NotNeeded;
+    std::printf(
+        "R14 connector ahead=%d rewritten=%d small=%d infeasible=%d ok=%d\n",
+        static_cast<int>(ahead), static_cast<int>(rewritten),
+        static_cast<int>(too_small), static_cast<int>(infeasible),
+        (rewrote && buffered && no_forward) ? 1 : 0);
+    return rewrote && buffered && no_forward ? 0 : 1;
+}
+
 // R11: a locally blocked cycle spends the no-progress window and then emits a
 // bounded reverse arc into known Free space.
 int test_reverse_recovery() {
@@ -510,7 +684,11 @@ int test_reverse_recovery() {
         }
     }
     out = core.step(snapshot(1.02, pose, goal, false));
-    const bool blocked = out.status == Status::NoPath;
+    // The Core holds a Valid no-progress cycle while it arms recovery instead
+    // of exporting the transient NoPath, so accept either form here.
+    const bool blocked =
+        out.status == Status::NoPath ||
+        (out.status == Status::Valid && out.reason == Reason::NoProgress);
     out = core.step(snapshot(1.04, pose, goal, false));
     out = core.step(snapshot(1.14, pose, goal, false));
     const bool reversed = out.status == Status::Valid &&
@@ -531,7 +709,9 @@ int main() {
                          test_stale_timeouts() + test_occupied_goal() +
                          test_goal_reached() + test_budget_resume() +
                          test_unknown_traversal() + test_reason_split() +
-                         test_goal_snap() + test_reverse_recovery();
+                         test_goal_snap() + test_reverse_recovery() +
+                         test_measured_speed_clamp() + test_turn_pair() +
+                         test_goal_connector();
     std::printf("RESULT %s failures=%d\n", failures == 0 ? "PASS" : "FAIL",
                 failures);
     return failures == 0 ? 0 : 1;

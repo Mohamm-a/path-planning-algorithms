@@ -6,8 +6,8 @@ and none is built by default:
 | Target | Purpose |
 | --- | --- |
 | `wall_sim` | End-to-end wall scenario; the historical baseline |
-| `core_regression` | Safety regression (C1, C3, L1, L2, Q3) |
-| `acceptance_sim` | Deterministic corridor, box, box-in-path and goal-near-obstacle acceptance test |
+| `core_regression` | Safety regression (C1, C3, L1, L2, Q3, R4-R14) |
+| `acceptance_sim` | Deterministic corridor, box, box-in-path, goal-near-obstacle and goal-abeam acceptance test |
 
 ## Scenario
 
@@ -113,9 +113,9 @@ weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=381 final 8.043227196 7.808955193 1.320803404` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT SUCCESS cycles=376 final 7.873546124 7.875626564 0.992686510` | Reaches the 0.2 m goal tolerance |
-| `rrt` | `RESULT SUCCESS cycles=386 final 7.925855160 7.837039471 1.143201590` | Reaches the 0.2 m goal tolerance |
+| `astar` | `RESULT SUCCESS cycles=381 final 8.044895172 7.810740471 1.324816465` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT SUCCESS cycles=376 final 7.873571396 7.875632763 0.992663622` | Reaches the 0.2 m goal tolerance |
+| `rrt` | `RESULT SUCCESS cycles=459 final 7.929700375 7.844523907 1.145234823` | Reaches the 0.2 m goal tolerance |
 
 With the former 0.30 m single circle the wall outcome moved with the contraction
 mode: D*-Lite reached the goal at 492 cycles with contraction on and exhausted
@@ -130,7 +130,7 @@ the counts are recorded above, not tuned. The wall is not an acceptance test.
 
 `acceptance_sim` is the scenario that certifies a build. Its scenarios keep every
 boolean decision 0.1 m away from its threshold. The current pinned build passes
-all twelve nominal runs.
+all twelve nominal runs plus the intentional `goal_abeam` recovery scenario.
 
 The guide boundary is `GlobalPlannerConfig::guide_clearance_m = 0.165 m` (body
 radius + planning margin + one half-cell diagonal), so it matches what TEB can
@@ -149,7 +149,7 @@ kept as a baseline but is **not** an acceptance test: it flips on sub-ULP
 differences between builds, so it cannot certify an ESP32 build.
 
 ```text
-acceptance_sim [corridor|box|box_path|goal_near] [astar|dstar|rrt] [sweep | dx dy]
+acceptance_sim [corridor|box|box_path|goal_near|goal_abeam] [astar|dstar|rrt] [sweep | dx dy]
 ```
 
 | Scenario | Geometry | Why it is robust |
@@ -158,6 +158,7 @@ acceptance_sim [corridor|box|box_path|goal_near] [astar|dstar|rrt] [sweep | dx d
 | `box` | 8 m × 8 m room, one 1.2 m block on the diagonal | One detour decision, 3.4 m between block and wall |
 | `box_path` | 6 m × 4 m room, one 0.8 m block directly on the start-goal line | Box-in-path detour, 1.6 m side gaps |
 | `goal_near` | 5 m × 5 m room, goal 0.20 m from an inflated block side | Goal snapping and original-goal arrival |
+| `goal_abeam` | 1.45 m corridor, goal 0.32 m behind-left, 129 degrees off heading | Forward connector is infeasible; reverse+forward turn-around reaches the goal |
 
 The obstacles sit in the fixed-borders layer, so every planner knows the map
 from cycle 0 and the run tests planning and tracking, not exploration. Pass
@@ -174,20 +175,31 @@ Results at `-O2` (current footprint):
 | `corridor` | `rrt` | 162 | 0.900 | `C2C2AC4D` |
 | `box` | `astar` | 296 | 0.106 | `E8C3BBE5` |
 | `box` | `dstar` | 295 | 0.116 | `D4F797A7` |
-| `box` | `rrt` | 332 | 0.181 | `925793B5` |
-| `box_path` | `astar` | 153 | 0.121 | `B2302DBF` |
+| `box` | `rrt` | 331 | 0.183 | `598E8297` |
+| `box_path` | `astar` | 152 | 0.124 | `1AB66EA5` |
 | `box_path` | `dstar` | 151 | 0.121 | `3764D1E7` |
 | `box_path` | `rrt` | 170 | 0.170 | `9B35C8ED` |
 | `goal_near` | `astar` | 79 | 0.201 | `68A45907` |
 | `goal_near` | `dstar` | 79 | 0.200 | `68A45907` |
 | `goal_near` | `rrt` | 83 | 0.215 | `E206A277` |
+| `goal_abeam` | `astar` | 77 | 0.371 | `AD4769EF` |
+| `goal_abeam` | `dstar` | 77 | 0.371 | `AD4769EF` |
+| `goal_abeam` | `rrt` | 77 | 0.371 | `AD4769EF` |
 
 All twelve nominal runs pass with no recovery event (no negative command and no
-`Reason::RecoveryReverse`). The new `box_path` and `goal_near` scenarios cover
-the two floor failures; both pass with all three planners. Each run ends with a
-`TRACE ... hash=` line over the per-cycle status. Compare that hash across
-builds; identical means the same status on every cycle. The per-cycle table is
-printed too, so a divergence can be located by diffing two runs.
+`Reason::RecoveryReverse` or `Reason::RecoveryForward`). `goal_abeam` is the
+intentional exception: it must command at least one reverse and one forward
+recovery arc, and all three planners reach the goal in 77 cycles. The
+`box_path` and `goal_near` scenarios cover the two earlier floor failures; both
+pass with all three planners. Each run ends with a `TRACE ... hash=` line over
+the per-cycle status. Compare that hash across builds; identical means the same
+status on every cycle. The per-cycle table is printed too, so a divergence can
+be located by diffing two runs.
+
+The `box`/RRT and `box_path`/A* hashes, and the wall RRT cycle count, moved from
+the pre-clamp baseline because a finite measured speed slightly above
+`MAX_SPEED_MPS` is now saturated before TEB. This is the intended R12 behavior;
+the paths still pass. The `goal_near` and corridor hashes are unchanged.
 
 **Cross-build rule:** builds must match in `-ffp-contract`, not just in `-O`
 level. `-O0` and `-O2` agree exactly when the contraction mode matches.
@@ -217,6 +229,22 @@ local plan. This is accepted as a known robustness limitation: the nominal
 12/12 matrix above is the certification baseline, and the hardware team will
 test the floor and report back if the goal-snap logic needs adjustment [FROM:
 Phase C decision].
+
+## Phase B safety regressions
+
+`core_regression` additionally covers the floor-test Items 16 and 17:
+
+| Test | Check | Result |
+| --- | --- | --- |
+| R12 | 2x `MAX_SPEED_MPS` measured speed is clamped to the command box with `Reason::MeasuredSpeedClamped`; a NaN speed still faults | pass |
+| R13 | In the 1.45 m corridor, the reverse+forward pair executes and reduces goal distance from 0.320 m to 0.197 m | pass |
+| R14 | Connector is `NotNeeded` ahead, `Rewritten` with a tail ending at the goal, `BufferTooSmall` at capacity 2, and `Infeasible` in the corridor | pass |
+
+The end-connector is attempted only when the goal is within one turning
+diameter and the heading error exceeds 90 degrees. The earlier broader
+"unrounded final corner" trigger was removed after it returned
+`GoalApproachInfeasible` on the certified `goal_near`/A* run. `PH-0030` remains
+`OPEN`; no new placeholder or configuration field was added.
 
 ## TEB option diagnostic
 

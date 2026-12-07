@@ -103,10 +103,12 @@ Footprint make_footprint() {
 bool placeholders_replaced() {
     const double max_steer = static_cast<double>(MAX_STEER_RAD);
     const double max_speed = static_cast<double>(MAX_SPEED_MPS);
+    const double max_reverse = static_cast<double>(MAX_REVERSE_SPEED_MPS);
     const double min_speed = static_cast<double>(MIN_SPEED_MPS);
     const double unknown_speed = static_cast<double>(UNKNOWN_SPEED_MPS);
     return WHEELBASE_M > 0.0 && max_steer > 0.0 &&
            max_steer < static_cast<double>(kPi) / 2.0 && max_speed > 0.0 &&
+           max_reverse > 0.0 && max_reverse <= max_speed &&
            footprint_valid() && GOAL_TOLERANCE_M > 0.0F &&
            min_speed > 0.0 && unknown_speed >= min_speed &&
            unknown_speed <= max_speed && MAX_ACCEL_MPS2 > 0.0 &&
@@ -594,21 +596,26 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     if (!is_finite(odometry.forward_speed) || !is_finite(snapshot.steering_angle)) {
         return invalid_plan(Status::Fault, Reason::PoseInvalid);
     }
-    // The speed is reconstructed by the odometry stage from encoder RPM, so a
-    // value that sat exactly at the limit can return one ULP above it. The
-    // projection below still clamps to the exact limit, so accepting the
-    // tolerance changes no command; without it the check is a fatal Fault on a
-    // rounding difference [FROM: Phase B trace, cross-build Fault at the speed
-    // limit].
-    const real speed_limit =
-        static_cast<real>(MAX_SPEED_MPS) * (real(1) + kInputTolerance);
-    const real reverse_limit =
-        static_cast<real>(MAX_REVERSE_SPEED_MPS) * (real(1) + kInputTolerance);
+    // The measured speed is an initial condition, not a command. The command
+    // projection below enforces [0, MAX_SPEED_MPS], so a finite measurement
+    // outside the box (motor overshoot, or the car coasting after a reverse) is
+    // saturated to the same box instead of faulting the run. The saturation is
+    // reported on the Valid plan; a non-finite speed stays a Fault [FROM:
+    // floor feedback, Item 16].
+    const real v_upper = static_cast<real>(MAX_SPEED_MPS);
+    const real v_lower = -static_cast<real>(MAX_REVERSE_SPEED_MPS);
+    real measured_speed = odometry.forward_speed;
+    bool speed_clamped = false;
+    if (measured_speed > v_upper) {
+        measured_speed = v_upper;
+        speed_clamped = true;
+    } else if (measured_speed < v_lower) {
+        measured_speed = v_lower;
+        speed_clamped = true;
+    }
     const real steer_limit =
         static_cast<real>(MAX_STEER_RAD) * (real(1) + kInputTolerance);
-    if (odometry.forward_speed > speed_limit ||
-        odometry.forward_speed < -reverse_limit ||
-        std::fabs(snapshot.steering_angle) > steer_limit) {
+    if (std::fabs(snapshot.steering_angle) > steer_limit) {
         return invalid_plan(Status::Fault, Reason::StateInvalid);
     }
 
@@ -619,7 +626,7 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     const real progress_speed =
         std::max({std::fabs(config.target_speed),
                   static_cast<real>(MIN_SPEED_MPS),
-                  std::fabs(odometry.forward_speed)});
+                  std::fabs(measured_speed)});
     const real step_distance =
         progress_speed * static_cast<real>(config.step_dt);
     TebConfig effective = config;
@@ -665,7 +672,7 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     point_at_s(guide.waypoints, lookahead_s, lookahead_point, lookahead_heading);
     (void)lookahead_point;  // only the terminal heading is costed
     const Problem pr{pose,
-                     odometry.forward_speed,
+                     measured_speed,
                      snapshot.steering_angle,
                      guide.waypoints,
                      costmap,
@@ -696,7 +703,7 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     Pose2D warm_pose = pose;
     real warm_s = start_projection.s;
     std::size_t warm_segment = start_projection.segment;
-    real warm_v = std::max(real(0), odometry.forward_speed);
+    real warm_v = std::max(real(0), measured_speed);
     real warm_delta = snapshot.steering_angle;
     for (std::size_t k = 0; k < n; ++k) {
         const real target_s = std::min(
@@ -788,7 +795,9 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     }
 
     return LocalPlan{x[0], x[n], PoseView{workspace.trajectory, n + 1},
-                     Status::Valid, Reason::None};
+                     Status::Valid,
+                     speed_clamped ? Reason::MeasuredSpeedClamped
+                                   : Reason::None};
 }
 
 }  // namespace core::teb

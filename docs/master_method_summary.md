@@ -47,7 +47,7 @@ The pipeline order is fixed:
 | 2. Map manager | On a new sweep | Marks the SLAM overlay, rebuilds the inflation layer, composes the costmap, and rebuilds the clearance distance field when the composed grid changes. A repeated sweep reuses the previous map and field without re-marking beams. |
 | 3. Global planner | On demand | Runs the selected planner (A*, D*-Lite, or RRT) when the goal, map generation, or replan period changes. Produces a topological waypoint guide. |
 | 4. TEB local planner | Every cycle | Optimizes forward speed and steering over a fixed horizon under the Ackermann limits and obstacle clearance, reading the pre-computed distance field instead of building one. |
-| 4a. Recovery supervisor | After TEB | Executes a bounded reverse arc through known `Free` cells when TEB blocks or makes no progress. |
+| 4a. Recovery supervisor | Trigger after TEB, execution before the next TEB solve | Executes a bounded back-out or reverse+forward turn-around through known `Free` cells when TEB blocks, the goal approach is infeasible, or there is no progress. |
 | 5. Output converter | Every cycle | Publishes the first plan step as the next pose and the two commands. |
 
 Each stage returns a status. A non-`Valid` status halts the cycle immediately: later stages do not run, the output carries that status, and the numeric fields are NaN. There is no silent fallback to a previous plan, zero command, or alternative algorithm. This fail-stop behaviour is what makes a failed map update, a missing path, or an invalid sensor sample visible to the host.
@@ -303,13 +303,13 @@ Projection enforces the physical limits before every cost evaluation:
 
 Speeds are clamped to the forward-only box `[0, MAX_SPEED_MPS]` and to an acceleration window around the previous speed, then to the minimum-speed deadband and the unknown-space cap. The deadband makes the command set `{0} ∪ [0.1, 0.3] m/s`; a nonzero speed below the minimum is raised when the acceleration window allows it, otherwise set to zero. The unknown cap lowers a step that starts in or enters an `Unknown` cell, decelerating within the acceleration window. Steering angles are clamped to the steering box and to a rate window around the previous angle. Because projection happens after every candidate step, the optimizer only searches over feasible histories; the output cannot violate the limits even if the unconstrained gradient points outside them.
 
-TEB never commands a negative speed. A bounded Core recovery supervisor, not TEB, executes reverse arcs and only through known `Free` cells. The final rollout is checked point by point, for every footprint circle. If any circle at any point on the horizon is inside its physical radius of a blocked cell, the cycle returns `NoPath` rather than publishing a colliding command. When the pose is within `GOAL_TOLERANCE_M` of the original finite goal, TEB returns `GoalReached` with exactly zero speed and steering before any guide or collision check.
+TEB never commands a negative speed. A bounded Core recovery supervisor, not TEB, executes reverse arcs and only through known `Free` cells; in the approach zone it can execute a reverse+forward turn-around as one attempt. Before TEB, an abeam goal whose forward connector is infeasible is handled by that supervisor; a finite measured speed outside the command box is saturated and reported as `MeasuredSpeedClamped`. The final rollout is checked point by point, for every footprint circle. If any circle at any point on the horizon is inside its physical radius of a blocked cell, the cycle returns `NoPath` rather than publishing a colliding command. When the pose is within `GOAL_TOLERANCE_M` of the original finite goal, TEB returns `GoalReached` with exactly zero speed and steering before any guide or collision check.
 
 ### 3.5 Goal resolution and recovery
 
 The requested goal is always the `GoalReached` target. The global planner may receive a snapped planning goal: when the requested point lacks guide clearance, Core searches clear cell centres within `GlobalPlannerConfig::goal_snap_radius_m` (0.15 m) and holds the snap for `goal_snap_hold_s`. If no candidate exists, the original goal is passed through so the planner returns `GoalOccupied` or `GoalTooClose`.
 
-After TEB, the Core recovery supervisor watches for `LocalPlanBlocked` or zero progress. After `RecoveryConfig::trigger_time_s`, it evaluates five reverse steering candidates, accepts only arcs whose 3-circle poses stay in known `Free` cells at `min_reverse_clearance_m`, and executes the longest safe arc at `reverse_speed_mps`. It then settles with zero commands; exhausted attempts return `NoPath`. TEB's speed box stays forward-only, and nominal acceptance rejects any reverse command.
+After TEB, the Core recovery supervisor watches for `LocalPlanBlocked`, `GoalApproachInfeasible` or zero progress. After `RecoveryConfig::trigger_time_s` it selects a **turn pair** first when the goal is inside `2 * min_turn_radius_m`: reverse candidates are simulated, then a forward arc from each reverse end. A pair is safe only when every 3-circle pose of both phases stays in known `Free` cells at `min_reverse_clearance_m`; it is scored by final goal distance plus `min_turn_radius_m * |heading error|`. If no pair improves on the current pose, the supervisor falls back to the longest safe single reverse arc at `reverse_speed_mps`. The reverse phase reports `RecoveryReverse`; after `settle_cycles` the forward phase reports `RecoveryForward`; exhausted attempts return `NoPath`. The plan cache is invalidated when a pair starts and after each attempt. TEB's speed box stays forward-only, and nominal acceptance rejects any reverse or forward recovery command except in the intentional `goal_abeam` scenario.
 
 ## 4. Embedded system constraints
 
@@ -393,9 +393,9 @@ to a boolean decision boundary that contraction of floating-point multiply-adds
 can change the outcome: at the former 0.30 m radius D*-Lite reached the goal in
 492 cycles with contraction on and exhausted the 800-cycle cap with it off. In
 the current configuration (3-circle footprint, pinned contraction) all three
-planners reach the goal: A* in 381 cycles, D*-Lite in 376 and RRT in 386. The
-counts moved with the footprint and the trackable guide clearance; they are
-recorded, not tuned.
+planners reach the goal: A* in 381 cycles, D*-Lite in 376 and RRT in 459. The
+counts moved with the footprint, the trackable guide clearance and the R12
+measured-speed clamp (RRT moved from 386); they are recorded, not tuned.
 
 The certification scenario is `sim/acceptance_sim`: scenarios constructed so
 that no boolean decision lies within 0.1 m of its threshold.
@@ -403,15 +403,19 @@ that no boolean decision lies within 0.1 m of its threshold.
 | Scenario | Planner | Cycles | Min clearance, m | `TRACE` hash |
 |---|---|---|---|---|
 | `corridor` | A* / D*-Lite / RRT | 162 / 162 / 162 | 0.873 / 0.873 / 0.900 | `C2C2AC4D` all |
-| `box` | A* / D*-Lite / RRT | 296 / 295 / 332 | 0.106 / 0.116 / 0.181 | `E8C3BBE5` / `D4F797A7` / `925793B5` |
-| `box_path` | A* / D*-Lite / RRT | 153 / 151 / 170 | 0.121 / 0.121 / 0.170 | `B2302DBF` / `3764D1E7` / `9B35C8ED` |
+| `box` | A* / D*-Lite / RRT | 296 / 295 / 331 | 0.106 / 0.116 / 0.183 | `E8C3BBE5` / `D4F797A7` / `598E8297` |
+| `box_path` | A* / D*-Lite / RRT | 152 / 151 / 170 | 0.124 / 0.121 / 0.170 | `1AB66EA5` / `3764D1E7` / `9B35C8ED` |
 | `goal_near` | A* / D*-Lite / RRT | 79 / 79 / 83 | 0.201 / 0.200 / 0.215 | `68A45907` / `68A45907` / `E206A277` |
+| `goal_abeam` | A* / D*-Lite / RRT | 77 / 77 / 77 | 0.371 / 0.371 / 0.371 | `AD4769EF` all |
 
-All twelve nominal runs pass, and none commands reverse. Each run ends with a
-status-trace hash over the per-cycle status; the current baseline was measured
-at `-O2` with contraction off. `box_path` and `goal_near` cover the two floor
-failures. The former 0.30 m baseline also passed the older scenarios 3/3 in both
-contraction modes; the current footprint was not re-run in both modes.
+All twelve nominal runs pass, and none commands reverse or forward recovery.
+`goal_abeam` intentionally commands both phases and reaches the goal with all
+three planners. Each run ends with a status-trace hash over the per-cycle
+status; the current baseline was measured at `-O2` with contraction off. The
+`box`/RRT and `box_path`/A* hashes moved when the R12 measured-speed clamp was
+added; all runs still pass. `box_path`, `goal_near` and `goal_abeam` cover the
+floor failures. The former 0.30 m baseline also passed the older scenarios 3/3
+in both contraction modes; the current footprint was not re-run in both modes.
 
 The build pins `-ffp-contract=off` on the core interface target, so the host
 build and every consumer linking it inherit one rounding mode

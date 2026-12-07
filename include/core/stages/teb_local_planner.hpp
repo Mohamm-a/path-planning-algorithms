@@ -129,11 +129,14 @@ public:
 
     // Optimizes speed and steering over the horizon, starting at snapshot.pose
     // with odometry.forward_speed and snapshot.steering_angle as initial state.
-    // Returns Status::NoPath when the guide or costmap leaves no collision-free
-    // trajectory, and propagates any non-Valid input status. Returns
-    // Status::GoalReached, with zero commands, when the pose is within
+    // A finite measured speed outside [−MAX_REVERSE_SPEED_MPS, MAX_SPEED_MPS]
+    // is saturated to that box and reported as Reason::MeasuredSpeedClamped on
+    // a Valid plan; a non-finite speed or an out-of-range steering angle remains
+    // a Fault. Returns Status::NoPath when the guide or costmap leaves no
+    // collision-free trajectory, and propagates any non-Valid input status.
+    // Returns Status::GoalReached, with zero commands, when the pose is within
     // GOAL_TOLERANCE_M of a finite snapshot goal [FROM: user approval, current
-    // task].
+    // task; measured-speed clamp FROM: floor feedback, Item 16].
     //
     // `field` is the clearance distance field for exactly this costmap, built
     // by GridMapManager when the composed grid last changed. A field whose

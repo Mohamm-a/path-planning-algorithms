@@ -18,8 +18,9 @@ host measurements or the lidcar team's own estimates.
 | `step()` allocation | `std::vector` inside TEB | caller-owned `TebWorkspace`; no allocation in `step()` |
 | Slow LiDAR | every cycle age-checked, re-marked | `InputSnapshot::is_new_sweep` gates both |
 | No goal | not supported | NaN goal selects a straight reactive guide |
-| TEB speed box | symmetric, reverse possible | forward-only `[0, MAX_SPEED_MPS]`; reverse belongs to the Core recovery supervisor |
-| Reverse recovery | none | bounded arc into known `Free` cells, `MAX_REVERSE_SPEED_MPS` = PH-0030 |
+| TEB speed box | symmetric, reverse possible | forward-only `[0, MAX_SPEED_MPS]`; a finite measured speed outside the box is saturated with `MeasuredSpeedClamped`, and reverse belongs to the Core recovery supervisor |
+| Reverse recovery | none | bounded back-out or reverse+forward turn-around through known `Free` cells; `MAX_REVERSE_SPEED_MPS` = PH-0030 |
+| Goal approach | follow the smoothed guide | if the goal is within one turning diameter with more than 90 degrees of heading error, the guide tail is rewritten with a tangent-arc connector; if no connector exists, `NoPath`/`GoalApproachInfeasible` starts a turn-around |
 | Goal near obstacle | planner receives the raw goal | planning goal snaps up to 0.15 m to a clear cell; `GoalReached` still uses the original goal |
 | Output | pose only | `v_cmd` and `delta_cmd` added |
 | Pin you reviewed | `43025eb` | `760412d` (Phase B safety fixes; float is the supported build) |
@@ -352,10 +353,14 @@ comparisons, none of which widens the physical boundary:
   1.5 m goal overshoot.
 - Clearance comparisons in D*-Lite, RRT and `line_is_clear` accept a `1e-5` m
   tolerance, so a pose one ULP inside the radius is not rejected.
-- TEB's input-limit guard accepts a `1e-5` relative overshoot. The odometry
-  stage reconstructs speed from encoder RPM, so a speed that sat exactly at
-  `MAX_SPEED_MPS` can return one ULP above it; that used to be a fatal `Fault`.
-  The projection still clamps to the exact limit, so no command changes.
+- TEB clamps a finite measured speed to
+  `[-MAX_REVERSE_SPEED_MPS, MAX_SPEED_MPS]` instead of faulting. The odometry
+  stage reconstructs speed from encoder RPM; a value at or above the limit can
+  exceed it by one ULP or, after a bad encoder sample, by much more. The plan is
+  still Valid, the command projection is unchanged, and the cycle reports
+  `Reason::MeasuredSpeedClamped`. A non-finite speed still faults at odometry
+  [FROM: floor feedback, Item 16]. The former `1e-5` input guard is superseded
+  by this clamp.
 
 The knobs you may reduce are runtime configuration, not code changes:
 `TebConfig::horizon_steps` and `TebConfig::iterations` dominate the cost, which

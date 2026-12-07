@@ -22,8 +22,8 @@ The core is a drop-in C++ library for an Ackermann-constrained autonomous robot.
 |---|---|---|---|---|
 | 1 | Odometry | `src/odometry.cpp` | Every cycle | Predicts the next pose from encoder speed and gyro yaw rate. |
 | 2 | Map manager | `src/map_manager.cpp` | On a new sweep | Updates the SLAM overlay from LiDAR, rebuilds inflation, composes the costmap, and rebuilds the clearance `DistanceField` when that composed grid changes. A repeated sweep reuses the existing map and field. |
-| 3 | Global planner manager | `src/global_planner_manager.cpp` | On demand | Produces a topological guide (waypoints) when the goal, map generation, or replan period changes. |
-| 3a | Core recovery supervisor | `src/core.cpp` | Every cycle after TEB | Detects a local block or zero progress and executes a bounded reverse arc through known `Free` cells; TEB itself is forward-only. |
+| 3 | Global planner manager | `src/global_planner_manager.cpp` | On demand | Produces a topological guide (waypoints) when the goal, map generation, or replan period changes. Rewrites an abeam goal tail with a forward tangent-arc connector when one exists. |
+| 3a | Core recovery supervisor | `src/core.cpp` | Trigger after TEB; execution before the next TEB solve | Detects a local block, an infeasible goal approach or zero progress and executes a bounded back-out or reverse+forward turn-around through known `Free` cells; TEB itself is forward-only. |
 | 4 | TEB local planner | `src/teb_local_planner.cpp` | Every cycle | Optimizes speed and steering over a horizon under Ackermann limits, reading the pre-computed `DistanceField` from the map manager instead of building one. |
 | 5 | Output converter | `src/output_converter.cpp` | Every cycle | Builds the `Output` from the local plan. |
 

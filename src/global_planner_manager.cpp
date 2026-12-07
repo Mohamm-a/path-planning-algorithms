@@ -502,6 +502,149 @@ Status round_guide_corners(const map::GridMap& grid, Point2D* points,
     return Status::Valid;
 }
 
+// ---------------------------------------------------------------------------
+// Forward end-connector
+// ---------------------------------------------------------------------------
+
+constexpr real kPiValue = real(3.14159265358979323846);
+
+// One forward arc+straight candidate from an anchor pose with a known heading.
+struct ForwardConnector {
+    bool ok = false;
+    std::size_t arc_steps = 0;
+    std::size_t straight_steps = 0;
+    real arc_start_angle = real(0);
+    real arc_sweep = real(0);
+    Point2D center{};
+    Point2D tangent{};
+    real length = real(0);
+};
+
+real positive_angle(real angle) {
+    const real two_pi = real(2) * kPiValue;
+    while (angle < real(0)) {
+        angle += two_pi;
+    }
+    while (angle >= two_pi) {
+        angle -= two_pi;
+    }
+    return angle;
+}
+
+bool connector_point_clear(const map::GridMap& grid, Point2D p, real radius) {
+    std::size_t ix = 0;
+    std::size_t iy = 0;
+    if (!point_to_cell(grid, p, ix, iy)) {
+        return false;
+    }
+    return !inside_radius(map::clearance(grid, p, radius), radius);
+}
+
+// Build the tangent arc+straight from `anchor` (position and heading) to the
+// goal for one turn side (+1 left, -1 right). The goal must lie outside the
+// turning circle, the forward tangent must point at it, and the arc sweep must
+// be at most pi/2. Every arc and intermediate straight sample is checked at
+// `smooth_clearance`; the exact goal uses `goal_clearance` because the goal
+// point is validated at the guide radius. Returns false if the candidate is
+// geometrically impossible or blocked.
+bool make_forward_connector(const map::GridMap& grid, Pose2D anchor,
+                            Point2D goal, real radius,
+                            real smooth_clearance, real goal_clearance,
+                            int side, ForwardConnector& out) {
+    if (side == 0 || !std::isfinite(radius) || !(radius > real(0)) ||
+        !std::isfinite(anchor.x) || !std::isfinite(anchor.y) ||
+        !std::isfinite(anchor.theta) || !std::isfinite(goal.x) ||
+        !std::isfinite(goal.y)) {
+        return false;
+    }
+    const real nx = -std::sin(anchor.theta) * static_cast<real>(side);
+    const real ny = std::cos(anchor.theta) * static_cast<real>(side);
+    const Point2D center{anchor.x + radius * nx, anchor.y + radius * ny};
+    const real gx = goal.x - center.x;
+    const real gy = goal.y - center.y;
+    const real d = std::sqrt(gx * gx + gy * gy);
+    if (!(d > radius + real(1e-4))) {
+        return false;  // goal inside or on the turning circle
+    }
+    const real phi_goal = std::atan2(gy, gx);
+    const real alpha = std::acos(std::clamp(radius / d, real(-1), real(1)));
+    const real phi_anchor = std::atan2(anchor.y - center.y, anchor.x - center.x);
+
+    bool found = false;
+    ForwardConnector best{};
+    for (int t = 0; t < 2; ++t) {
+        const real phi_tangent = phi_goal + (t == 0 ? alpha : -alpha);
+        const Point2D tangent{center.x + radius * std::cos(phi_tangent),
+                              center.y + radius * std::sin(phi_tangent)};
+        const real sweep = positive_angle(
+            static_cast<real>(side) * (phi_tangent - phi_anchor));
+        if (!(sweep <= kPiValue / real(2) + real(1e-5))) {
+            continue;
+        }
+        const real heading =
+            phi_tangent +
+            static_cast<real>(side) * kPiValue / real(2);
+        const real tx = goal.x - tangent.x;
+        const real ty = goal.y - tangent.y;
+        const real along = tx * std::cos(heading) + ty * std::sin(heading);
+        if (along < -real(1e-5)) {
+            continue;  // tangent faces away from the goal
+        }
+        const real straight_length = std::sqrt(tx * tx + ty * ty);
+        ForwardConnector c;
+        c.ok = true;
+        c.arc_start_angle = phi_anchor;
+        c.arc_sweep = sweep;
+        c.center = center;
+        c.tangent = tangent;
+        c.arc_steps =
+            sweep <= real(1e-6)
+                ? 0
+                : static_cast<std::size_t>(std::ceil(
+                      sweep * radius /
+                      (real(0.5) * map::kCellResolution_m)));
+        c.straight_steps = std::max<std::size_t>(
+            1, static_cast<std::size_t>(std::ceil(
+                   straight_length /
+                   (real(0.5) * map::kCellResolution_m))));
+        c.length = sweep * radius + straight_length;
+        if (!found || c.length < best.length - real(1e-5)) {
+            best = c;
+            found = true;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+
+    for (std::size_t i = 1; i <= best.arc_steps; ++i) {
+        const real fraction =
+            static_cast<real>(i) / static_cast<real>(best.arc_steps);
+        const real angle = best.arc_start_angle +
+                           static_cast<real>(side) * best.arc_sweep * fraction;
+        const Point2D p{best.center.x + radius * std::cos(angle),
+                        best.center.y + radius * std::sin(angle)};
+        if (!connector_point_clear(grid, p, smooth_clearance)) {
+            return false;
+        }
+    }
+    const real dx = goal.x - best.tangent.x;
+    const real dy = goal.y - best.tangent.y;
+    for (std::size_t i = 1; i <= best.straight_steps; ++i) {
+        const real fraction =
+            static_cast<real>(i) / static_cast<real>(best.straight_steps);
+        const Point2D p{best.tangent.x + fraction * dx,
+                        best.tangent.y + fraction * dy};
+        const real radius_here =
+            i == best.straight_steps ? goal_clearance : smooth_clearance;
+        if (!connector_point_clear(grid, p, radius_here)) {
+            return false;
+        }
+    }
+    out = best;
+    return true;
+}
+
 // Search state for one A* plan() call. Holds references to caller storage only.
 struct Search {
     const map::GridMap& grid;
@@ -1729,6 +1872,134 @@ public:
 };
 
 }  // namespace
+
+GoalApproachStatus shape_goal_approach(Pose2D pose, Point2D goal,
+                                       map::GridMap grid,
+                                       const GlobalPlannerConfig& config,
+                                       WaypointBuffer& out,
+                                       GlobalGuide& guide) {
+    if (guide.status != Status::Valid || guide.waypoints.data == nullptr ||
+        guide.waypoints.count < 2 || out.data == nullptr) {
+        return GoalApproachStatus::NotNeeded;
+    }
+    if (guide.waypoints.data != out.data) {
+        // The guide does not point into the caller buffer, so its tail cannot
+        // be rewritten in place. The Core always passes the same buffer.
+        return GoalApproachStatus::NotNeeded;
+    }
+    if (out.capacity < guide.waypoints.count) {
+        return GoalApproachStatus::BufferTooSmall;
+    }
+    const real radius = config.min_turn_radius_m;
+    const real clearance = config.guide_clearance_m;
+    const real smooth = clearance + static_cast<real>(PATH_SMOOTH_MARGIN_M);
+    if (!std::isfinite(radius) || !(radius > real(0)) ||
+        !std::isfinite(clearance) || !(clearance > real(0)) ||
+        !std::isfinite(smooth) || !(smooth > real(0)) ||
+        !std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+        !std::isfinite(pose.theta) || !std::isfinite(goal.x) ||
+        !std::isfinite(goal.y)) {
+        return GoalApproachStatus::NotNeeded;
+    }
+
+    const real gx = goal.x - pose.x;
+    const real gy = goal.y - pose.y;
+    const real distance = std::sqrt(gx * gx + gy * gy);
+    const real trigger = real(2) * radius;
+    const bool close = distance <= trigger + real(1e-5);
+    const real heading_error = std::fabs(
+        wrap_to_pi(std::atan2(gy, gx) - pose.theta));
+    // Only a goal that is genuinely abeam or behind (more than a quarter turn
+    // from the current heading, inside one turning diameter) asks for a
+    // connector. An unrounded corner alone is not enough: ordinary tight goals
+    // are still trackable by TEB, and treating them as infeasible would stop a
+    // certified run [FROM: goal_near/A* trace, current task].
+    const bool heading_needs =
+        close && heading_error > kPiValue / real(2) + real(1e-4);
+    if (!heading_needs) {
+        return GoalApproachStatus::NotNeeded;
+    }
+
+    bool saw_buffer = false;
+    const int sides[2] = {1, -1};
+    const auto try_anchor = [&](Pose2D anchor, std::size_t keep,
+                                bool write_anchor) -> bool {
+        bool found = false;
+        int best_side = 0;
+        ForwardConnector best{};
+        for (const int side : sides) {
+            ForwardConnector connector;
+            if (!make_forward_connector(grid, anchor, goal, radius, smooth,
+                                        clearance, side, connector)) {
+                continue;
+            }
+            if (!found || connector.length < best.length - real(1e-5)) {
+                best = connector;
+                best_side = side;
+                found = true;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        const std::size_t needed = best.arc_steps + best.straight_steps +
+                                   (write_anchor ? 1 : 0);
+        if (keep + needed > out.capacity) {
+            saw_buffer = true;
+            return false;
+        }
+        std::size_t write = keep;
+        if (write_anchor) {
+            out.data[write++] = Point2D{anchor.x, anchor.y};
+        }
+        for (std::size_t i = 1; i <= best.arc_steps; ++i) {
+            const real fraction =
+                static_cast<real>(i) / static_cast<real>(best.arc_steps);
+            const real angle = best.arc_start_angle +
+                               static_cast<real>(best_side) *
+                                   best.arc_sweep * fraction;
+            out.data[write++] =
+                Point2D{best.center.x + radius * std::cos(angle),
+                        best.center.y + radius * std::sin(angle)};
+        }
+        const real dx = goal.x - best.tangent.x;
+        const real dy = goal.y - best.tangent.y;
+        for (std::size_t i = 1; i <= best.straight_steps; ++i) {
+            const real fraction =
+                static_cast<real>(i) /
+                static_cast<real>(best.straight_steps);
+            out.data[write++] =
+                Point2D{best.tangent.x + fraction * dx,
+                        best.tangent.y + fraction * dy};
+        }
+        guide.waypoints = PointView{out.data, write};
+        guide.reason = Reason::None;
+        return true;
+    };
+
+    // Prefer the connector from the car's current pose: it is the only one
+    // that checks the approach against the actual heading. If it is blocked,
+    // try the guide tail from the goal backwards.
+    if (try_anchor(pose, 0, true)) {
+        return GoalApproachStatus::Rewritten;
+    }
+    for (std::size_t k = guide.waypoints.count - 1; k > 0; --k) {
+        const Point2D previous = guide.waypoints.data[k - 1];
+        const Point2D current = guide.waypoints.data[k];
+        const real ux = current.x - previous.x;
+        const real uy = current.y - previous.y;
+        const real length = std::sqrt(ux * ux + uy * uy);
+        if (!(length > real(1e-6))) {
+            continue;
+        }
+        const Pose2D anchor{current.x, current.y, std::atan2(uy, ux)};
+        if (try_anchor(anchor, k + 1, false)) {
+            return GoalApproachStatus::Rewritten;
+        }
+    }
+    return saw_buffer ? GoalApproachStatus::BufferTooSmall
+                      : GoalApproachStatus::Infeasible;
+}
 
 std::unique_ptr<IGlobalPlanner> make_global_planner(GlobalPlannerKind kind) {
     switch (kind) {

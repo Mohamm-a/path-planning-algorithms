@@ -121,6 +121,9 @@ struct Scenario {
     const Box* boxes;
     std::size_t box_count;
     int max_cycles;
+    // Nominal scenarios must never invoke recovery. goal_abeam intentionally
+    // requires the reverse+forward turn and checks both phases.
+    bool allow_recovery;
 };
 
 // Wall thickness 0.3 m. The corridor free span is y in [0, 2], so the robot on
@@ -132,7 +135,7 @@ const Box kCorridorBoxes[] = {
 
 const Scenario kCorridor{"corridor", -0.3F, -0.3F, 6.3F, 2.3F,
                          Point2D{0.5F, 1.0F}, 0.0F, Point2D{5.5F, 1.0F},
-                         kCorridorBoxes, 2, 500};
+                         kCorridorBoxes, 2, 500, false};
 
 // Perimeter plus one 1.2 m block centred at (4, 4). The free gap between the
 // block and each wall is 3.4 m.
@@ -145,7 +148,7 @@ const Box kRoomBoxes[] = {
 };
 
 const Scenario kRoom{"box", -0.3F, -0.3F, 8.3F, 8.3F, Point2D{1.0F, 1.0F},
-                     0.0F, Point2D{7.0F, 7.0F}, kRoomBoxes, 5, 900};
+                     0.0F, Point2D{7.0F, 7.0F}, kRoomBoxes, 5, 900, false};
 
 // Box directly on the start-goal line in a 6 m x 4 m room. The gap above and
 // below the block is 1.6 m, so the only way through is a real detour.
@@ -158,7 +161,7 @@ const Box kBoxPathBoxes[] = {
 };
 const Scenario kBoxPath{"box_path", -0.3F, -0.3F, 6.3F, 4.3F,
                         Point2D{0.8F, 2.0F}, 0.0F, Point2D{5.2F, 2.0F},
-                        kBoxPathBoxes, 5, 700};
+                        kBoxPathBoxes, 5, 700, false};
 
 // Goal 0.14 m from a box side: the exact goal fails the guide clearance, so
 // Core must snap the planning goal to a nearby clear cell while GoalReached
@@ -172,7 +175,24 @@ const Box kGoalNearBoxes[] = {
 };
 const Scenario kGoalNear{"goal_near", -0.3F, -0.3F, 5.3F, 5.3F,
                          Point2D{0.7F, 2.35F}, 0.0F, Point2D{3.2F, 2.35F},
-                         kGoalNearBoxes, 5, 700};
+                         kGoalNearBoxes, 5, 700, false};
+
+// Goal abeam and slightly behind, in a corridor too narrow for a U-turn. The
+// car starts 0.46 m from the goal with 102 deg of heading error; a forward-only
+// tangent arc is blocked by the left wall (goal inside the turning circle) and
+// by the right wall (outer sweep), so the end connector is Infeasible and the
+// reverse+forward pair must rotate the car and close the distance. This is the
+// deterministic state-machine shape of the floor run at 16:46 [FROM: floor
+// feedback, Item 17].
+const Box kGoalAbeamBoxes[] = {
+    {-0.3F, -0.3F, 2.3F, 0.0F},
+    {-0.3F, 2.5F, 2.3F, 2.8F},
+    {-0.3F, -0.3F, 0.3F, 2.8F},
+    {1.7F, -0.3F, 2.0F, 2.8F},
+};
+const Scenario kGoalAbeam{"goal_abeam", -0.3F, -0.3F, 2.0F, 2.8F,
+                          Point2D{1.0F, 1.0F}, 1.5707963F,
+                          Point2D{0.75F, 0.8F}, kGoalAbeamBoxes, 4, 900, true};
 
 real wrap_angle(real a) {
     real t = std::fmod(a + kPi, real(2) * kPi);
@@ -549,6 +569,8 @@ int run(const Scenario& sc, GlobalPlannerKind planner,
 
     std::uint32_t trace = 2166136261U;
     real min_clearance = std::numeric_limits<real>::infinity();
+    std::size_t reverse_commands = 0;
+    std::size_t forward_commands = 0;
     Pose2D pose{sc.start.x + start_dx, sc.start.y + start_dy, sc.start_theta};
     Sensors last{real(0), real(0), real(0)};  // robot starts at rest
     StepTimer timer;
@@ -575,6 +597,14 @@ int run(const Scenario& sc, GlobalPlannerKind planner,
             return result;
         }
         if (dist_goal <= kGoalTol) {
+            if (sc.allow_recovery &&
+                (reverse_commands == 0 || forward_commands == 0)) {
+                std::printf(
+                    "RESULT FAIL scenario=%s planner=%s reason=no_turn cycle=%d reverse=%zu forward=%zu\n",
+                    sc.name, planner_name, k, reverse_commands,
+                    forward_commands);
+                return 1;
+            }
             std::printf(
                 "RESULT PASS scenario=%s planner=%s cycles=%d final %.9f %.9f %.9f min_clearance %.9f\n",
                 sc.name, planner_name, k, static_cast<double>(pose.x),
@@ -641,10 +671,19 @@ int run(const Scenario& sc, GlobalPlannerKind planner,
                 static_cast<int>(out.reason));
             return 1;
         }
-        // A nominal run must never invoke the Core recovery supervisor. Any
-        // reverse command, even a Valid one, is a failure here [FROM: user
-        // instruction, current task].
-        if (out.reason == Reason::RecoveryReverse || out.v_cmd < real(0)) {
+        // A nominal run must never invoke the Core recovery supervisor. A
+        // reverse command or the forward phase, even a Valid one, is a failure
+        // there [FROM: user instruction, current task]. goal_abeam is the one
+        // scenario that requires both phases.
+        if (out.v_cmd < real(0)) {
+            ++reverse_commands;
+        }
+        if (out.reason == Reason::RecoveryForward && out.v_cmd > real(0)) {
+            ++forward_commands;
+        }
+        if (!sc.allow_recovery &&
+            (out.reason == Reason::RecoveryReverse ||
+             out.reason == Reason::RecoveryForward || out.v_cmd < real(0))) {
             std::printf(
                 "RESULT FAIL scenario=%s planner=%s reason=recovery_reverse cycle=%d detail=%d\n",
                 sc.name, planner_name, k, static_cast<int>(out.reason));
@@ -675,6 +714,8 @@ int main(int argc, char** argv) {
         sc = &kBoxPath;
     } else if (std::strcmp(scenario_name, "goal_near") == 0) {
         sc = &kGoalNear;
+    } else if (std::strcmp(scenario_name, "goal_abeam") == 0) {
+        sc = &kGoalAbeam;
     } else {
         std::printf("RESULT FAIL invalid scenario argument '%s'\n", scenario_name);
         return 2;

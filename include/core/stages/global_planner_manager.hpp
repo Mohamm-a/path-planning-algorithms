@@ -157,6 +157,33 @@ struct PlanCache {
     double planned_at;             // s; caller-defined epoch
 };
 
+// Result of the forward end-connector pass. The connector is a tangent arc at
+// min_turn_radius_m followed by a straight to the goal. It is tried when the
+// goal is within one turning diameter and the heading error from the current
+// pose exceeds pi/2; a merely tight final corner remains trackable by TEB and
+// does not trigger a rewrite. Both turn sides and the car pose plus guide
+// anchors are tried; the arc sweep is at most pi/2.
+enum class GoalApproachStatus {
+    NotNeeded,      // goal far, or heading error <= pi/2; guide left untouched
+    Rewritten,      // the guide tail was replaced by a clear connector
+    Infeasible,     // no forward connector exists; the Core must turn around
+    BufferTooSmall, // a connector exists but does not fit the caller buffer
+};
+
+// Rewrites the tail of a Valid guide into a forward-feasible approach when the
+// current one is not. Every connector sample must clear
+// guide_clearance_m + PATH_SMOOTH_MARGIN_M; the exact goal is checked at
+// guide_clearance_m. Points are written into `out`, and guide.waypoints is
+// updated to the new prefix plus connector. Nothing is truncated: a connector
+// that does not fit returns BufferTooSmall. The function does not allocate and
+// does not change planner state. It assumes guide.waypoints.data == out.data
+// and guide.status == Status::Valid; otherwise it returns NotNeeded.
+GoalApproachStatus shape_goal_approach(Pose2D pose, Point2D goal,
+                                       map::GridMap grid,
+                                       const GlobalPlannerConfig& config,
+                                       WaypointBuffer& out,
+                                       GlobalGuide& guide);
+
 // Global planner strategy interface (A*, D*-Lite, RRT).
 class IGlobalPlanner {
 public:

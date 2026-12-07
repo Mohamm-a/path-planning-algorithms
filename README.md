@@ -20,7 +20,11 @@ planning margin and one half-cell diagonal), while TEB enforces the full
 3-circle body. The guide is smoothed with the minimum turning radius and its
 corners are rounded into arcs where they fit. Unknown cells are traversable,
 optimistically, at `UNKNOWN_SPEED_MPS`. TEB is forward-only; reverse motion is
-produced only by the bounded Core recovery supervisor.
+produced only by the bounded Core recovery supervisor, which executes either a
+single back-out arc or a reverse+forward turn-around when the goal is abeam or
+behind. On approach, a guide whose goal lies within one turning diameter with
+more than a quarter turn of heading error is rewritten with a tangent-arc end
+connector before TEB sees it.
 
 ## Build
 
@@ -104,7 +108,7 @@ must stay valid for the lifetime of the `Core`. `Core` is not copyable.
 | --- | --- | --- |
 | `teb_config` | `teb::TebConfig` | TEB tuning. Must be supplied in full |
 | `planner_config` | `global_planner::GlobalPlannerConfig` | A*/D*-Lite expansion limit and RRT limits |
-| `recovery_config` | `RecoveryConfig` | Bounded reverse-recovery limits; separate from TEB |
+| `recovery_config` | `RecoveryConfig` | Bounded back-out and turn-around limits; separate from TEB |
 | `fixed_borders` | `map::GridMap` | Static map layer (read-only) |
 | `slam_overlay` | `map::MutableGridMap` | SLAM layer. Updated in place each cycle |
 | `inflation` | `map::MutableGridMap` | Inflation layer, written each cycle |
@@ -170,8 +174,8 @@ the selected planner only.
 - `Output::reason` is diagnostic. It names the first failing sensor, the
   planner outcome (for example `GoalOccupied`) or the local-plan rejection; it
   never changes the control decision. When `status` is `Valid` it is `None`,
-  except that a cycle running on the previous guide while a bounded planner
-  search resumes reports `PlannerBudgetExhausted`.
+  except for the advisory/diagnostic values `PlannerBudgetExhausted`,
+  `MeasuredSpeedClamped`, `RecoveryReverse` and `RecoveryForward`.
 - The core is deterministic. It reads no wall clock, and it holds no hidden
   state beyond the `Core` object.
 
@@ -187,7 +191,7 @@ the selected planner only.
 | Status | Meaning |
 | --- | --- |
 | `Valid` | Stage output is usable |
-| `NoPath` | Occupied start or goal, insufficient guide clearance at an endpoint, no route in the composed grid, or no collision-free TEB trajectory |
+| `NoPath` | Occupied start or goal, insufficient guide clearance at an endpoint, no route in the composed grid, no forward end connector in the approach zone (`GoalApproachInfeasible`), or no collision-free TEB trajectory |
 | `StaleSensor` | A checked fast-sensor age exceeds `SENSOR_STALE_TIMEOUT_S` (PH-0005), or a newly delivered LiDAR sweep exceeds `LIDAR_STALE_TIMEOUT_S` (PH-0023) |
 | `PlannerTimeout` | A*/D*-Lite exceeded `max_expansions`, or RRT exhausted `max_nodes` without reaching the goal tolerance. The search state is resumable and the previous guide is kept while the request is unchanged |
 | `Fault` | Invalid input, uninitialized core, placeholder guard, or undersized buffer. Also a negative or non-finite sensor age |
@@ -210,16 +214,35 @@ There are no silent fallbacks. A non-`Valid` status is always reported.
 | `StartOccupied`, `GoalOccupied`, `StartTooClose`, `GoalTooClose`, `NoPath` | Global planning outcome |
 | `PlannerBudgetExhausted` | Expansion or node budget spent; A*/D*-Lite state is resumable |
 | `LocalPlanBlocked`, `NumericalFault` | TEB collision rejection or non-finite optimization result |
-| `RecoveryReverse`, `RecoveryBlocked`, `RecoveryExhausted`, `NoProgress` | Core recovery diagnosis; `RecoveryReverse` is the only Valid reverse command |
+| `RecoveryReverse`, `RecoveryForward`, `RecoveryBlocked`, `RecoveryExhausted`, `NoProgress` | Core recovery diagnosis; `RecoveryReverse` and `RecoveryForward` are Valid arc commands |
+| `MeasuredSpeedClamped` | Valid: a finite measured speed outside the command box was saturated to it |
+| `GoalApproachInfeasible` | NoPath: the goal is in the approach zone and no forward tangent-arc connector exists |
 
 ## Known limitations
 
 - **Corner stall and recovery.** TEB is forward-only and may return
   `LocalPlanBlocked` at a tight corner. Core then waits
-  `RecoveryConfig::trigger_time_s` without pose progress and tries a bounded
-  reverse arc, only through known `Free` cells. Exhaustion is reported as
-  `NoPath`, never silently hidden. Reverse speed is PH-0030, still provisional.
-  [FROM: `src/core.cpp`, `src/teb_local_planner.cpp`]
+  `RecoveryConfig::trigger_time_s` without pose progress. In the approach zone
+  (goal within `2 * min_turn_radius_m`) it first evaluates reverse+forward
+  turn-around pairs and picks the one that minimizes final goal distance plus
+  `min_turn_radius_m * |heading error|`; if no pair improves on the current
+  pose, it falls back to the bounded single back-out arc. Both phases run only
+  through known `Free` cells at `min_reverse_clearance_m`. Exhaustion is
+  reported as `NoPath`, never silently hidden. The reverse speed is PH-0030,
+  still provisional. A snap-to-exact goal refinement invalidates the plan
+  cache but does not abort an in-flight pair. [FROM: `src/core.cpp`]
+- **Measured-speed saturation.** A finite measured speed outside
+  `[-MAX_REVERSE_SPEED_MPS, MAX_SPEED_MPS]` is clamped inside TEB and reported
+  as `MeasuredSpeedClamped` on a Valid cycle; it is not a `Fault`. A non-finite
+  speed still faults at odometry. This changes the tie-breaking of a few
+  nominal traces relative to the pre-clamp baseline; all nominal acceptance
+  runs still pass. [FROM: floor feedback, Item 16]
+- **End-connector trigger is narrow.** The forward connector is attempted only
+  when the goal is within one turning diameter and the heading error exceeds
+  90 degrees. A merely tight final corner is left to TEB; treating it as
+  infeasible stopped a certified `goal_near` run during development. Nominal
+  acceptance rejects both `RecoveryReverse` and `RecoveryForward`. [FROM:
+  Phase B implementation, current task]
 - **D*-Lite path-shape allowance.** D*-Lite smoothing permits two extra cell
   steps over `PH-0022` for its cell-centre extraction. The clearance check is
   unchanged, but this is a D*-Lite-specific shaping assumption. See

@@ -74,10 +74,10 @@ The TEB stage never accepts a steering command outside the physical limits. It e
 
 Because every candidate is projected onto these limits before its cost is computed, the optimizer only searches over feasible steering histories. [FROM: src/teb_local_planner.cpp, `project()`]
 
-The speed is limited in the same way: `0 ≤ v ≤ MAX_SPEED_MPS`, and the speed change per step is limited by `MAX_ACCEL_MPS2 * dt`. TEB is forward-only; reverse is a Core recovery arc, not a TEB command. Two further policies apply [FROM: user approval, current task]:
+The speed is limited in the same way: `0 ≤ v ≤ MAX_SPEED_MPS`, and the speed change per step is limited by `MAX_ACCEL_MPS2 * dt`. TEB is forward-only; reverse is a Core recovery arc, not a TEB command. A finite measured speed outside `[-MAX_REVERSE_SPEED_MPS, MAX_SPEED_MPS]` is saturated to that box before optimization and reported as `Reason::MeasuredSpeedClamped`; a non-finite speed still faults. Three further policies apply [FROM: user approval, current task]:
 
 - **Minimum-speed deadband.** The command set is `{0} ∪ [MIN_SPEED_MPS, MAX_SPEED_MPS]`. A nonzero speed below `MIN_SPEED_MPS` is raised to the minimum when the acceleration window allows it, otherwise set to zero. The drive stalls near 0.07 m/s, so a command in the gap is not usable.
 - **Unknown-space cap.** A step that starts in or enters an `Unknown` cell is limited to `UNKNOWN_SPEED_MPS`. If the acceleration window cannot reach the cap in one step, the projection commands the fastest allowed deceleration and the following steps finish it. The cap never overrides the acceleration limit.
-- **Reverse supervisor.** A bounded Core-level arc may command `-MAX_REVERSE_SPEED_MPS` only after a local block or no-progress timeout. It requires every 3-circle pose to remain in known `Free` cells and never enters `Unknown`.
+- **Reverse supervisor.** A bounded Core-level arc may command `-MAX_REVERSE_SPEED_MPS` only after a local block, an infeasible goal approach or a no-progress timeout. In the approach zone it can execute a reverse+forward turn-around as one attempt; the forward phase uses `MIN_SPEED_MPS` and `Reason::RecoveryForward`. Every 3-circle pose of both phases must remain in known `Free` cells and never enters `Unknown`.
 
 > **Assumption:** The model has no slip, tire force, or actuator delay. Real motion can differ from the model at high speed or on low-friction surfaces. [ASSUMED: AGENTS.md states no dynamics.]

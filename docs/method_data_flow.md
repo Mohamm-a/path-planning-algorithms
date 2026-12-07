@@ -80,17 +80,20 @@ Stage order determines which code wins. Freshness is checked first, so a stale o
 the local collision rejection (`LocalPlanBlocked`), a stage-specific setup
 failure (`TebConfigInvalid`, `TebHorizonInvalid`, `TebGridInvalid`,
 `PlannerConfigInvalid`, `PlannerWorkspaceInvalid`, `GridInvalid`,
-`RecoveryConfigInvalid`, `RrtStateInvalid`, `ConfigMutated`), or a recovery
-outcome (`RecoveryReverse`, `RecoveryBlocked`, `RecoveryExhausted`,
-`NoProgress`).
+`RecoveryConfigInvalid`, `RrtStateInvalid`, `ConfigMutated`), a goal-approach
+failure (`GoalApproachInfeasible`), a speed saturation
+(`MeasuredSpeedClamped`), or a recovery outcome (`RecoveryReverse`,
+`RecoveryForward`, `RecoveryBlocked`, `RecoveryExhausted`, `NoProgress`).
 
 On a `Valid` cycle `reason` is normally `None`. A valid cycle that keeps the
 previous guide while a bounded A*/D*-Lite search resumes reports
-`PlannerBudgetExhausted`, which is advisory only. [FROM: user approval, current
-task]
+`PlannerBudgetExhausted`, which is advisory only. A valid cycle that saturated
+the measured speed reports `MeasuredSpeedClamped`; the recovery arcs report
+`RecoveryReverse` and `RecoveryForward`. [FROM: user approval, current task]
 
-`RecoveryReverse` is the one `Valid` reason that commands reverse motion. A
-nominal acceptance run treats it, or any negative `v_cmd`, as a failure.
+A nominal acceptance run treats any negative `v_cmd`, `Reason::RecoveryReverse`
+or `Reason::RecoveryForward` as a failure. The `goal_abeam` scenario is the one
+intentional exception and must exercise both phases.
 
 ## Goal resolution and recovery
 
@@ -98,12 +101,18 @@ The requested goal is kept for `GoalReached`; a separate planning goal may be
 snapped to the nearest clear Free cell centre within
 `GlobalPlannerConfig::goal_snap_radius_m` when the requested point fails the
 guide clearance. The snap is held for `goal_snap_hold_s` to prevent
-oscillation. If no clear candidate exists, the original goal is passed to the
-planner so `GoalOccupied` or `GoalTooClose` is reported.
+oscillation. When the hold expires and the exact goal becomes usable, the plan
+cache is invalidated but an in-flight recovery pair is not aborted. If no clear
+candidate exists, the original goal is passed to the planner so `GoalOccupied`
+or `GoalTooClose` is reported.
 
-After TEB, the Core recovery supervisor watches for `LocalPlanBlocked` or a
-`Valid` plan with no pose progress. After `trigger_time_s`, it tries a bounded
-reverse arc in known `Free` space only; TEB never commands reverse. See
+The trigger is evaluated after TEB: `LocalPlanBlocked`, `GoalApproachInfeasible`,
+or a `Valid` plan with no pose progress for `trigger_time_s`. The resulting
+state is executed at the start of the next cycle, before the global planner and
+TEB. The supervisor first tries a reverse+forward turn pair when the goal is in
+the approach zone; if no pair improves, it falls back to one bounded reverse arc
+in known `Free` space only. TEB never commands reverse. A snap-to-exact goal
+refinement invalidates the plan cache but does not abort the pair. See
 `docs/method_algorithms.md` §5–6.
 
 ## Sensor timestamp staleness

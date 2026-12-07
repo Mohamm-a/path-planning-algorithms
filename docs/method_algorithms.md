@@ -320,6 +320,22 @@ function plan_rrt(start, goal, grid):
   before the cell-chain smoother sees them. The straight start-to-goal check
   short-circuits an open map.
 
+### 3f. Goal end-connector
+
+After the planner returns a Valid guide, Core evaluates `shape_goal_approach`
+with the plan-time pose. The pass only runs when the goal is within
+`2 * min_turn_radius_m` and the heading error to the goal exceeds 90 degrees;
+a tight final corner on its own is left to TEB. The connector is a tangent arc
+of at most 90 degrees at `min_turn_radius_m`, followed by a straight to the
+goal. It is tried on both turn sides and started from the pose as well as from
+suitable guide anchors; the shortest clear connector wins. Every sample except
+the goal must clear `guide_clearance_m + PATH_SMOOTH_MARGIN_M`; the exact goal
+is checked at `guide_clearance_m`. A connector that cannot be built returns
+`Infeasible`, which Core maps to `NoPath`/`GoalApproachInfeasible`; one that does
+not fit the caller's `WaypointBuffer` returns `BufferTooSmall`, which Core maps
+to `Fault`/`BufferInvalid` and never truncates. [FROM: Phase B approval, current
+task]
+
 ## 4. TEB local planner
 
 Source: `src/teb_local_planner.cpp`. [FROM: src/teb_local_planner.cpp header]
@@ -411,7 +427,12 @@ TEB never commands a negative speed. Reverse is exclusively the Core recovery
 supervisor's job; a measured negative speed left over from a just-finished
 recovery is treated as zero for the first forward projection.
 
-The initial speed and steering must already lie inside their limits. If not, `solve()` returns `Fault` with `StateInvalid`.
+A finite measured speed outside `[-MAX_REVERSE_SPEED_MPS, MAX_SPEED_MPS]` is
+saturated to that box before it enters the optimizer, and a Valid plan reports
+`Reason::MeasuredSpeedClamped`. A non-finite speed remains a `Fault`
+(`StateInvalid`); a steering angle outside its box is also still a `Fault`. The
+clamp is diagnostic, not a silent correction: the output reason names it
+[FROM: floor feedback, Item 16].
 
 ### 4e. Optimization loop
 
@@ -460,22 +481,44 @@ handled one stage above it, not inside the optimizer.
 |---|---|
 | `Idle` | Normal tracking |
 | `Confirm` | A blocked cycle or zero-progress cycle is timing out |
-| `Reverse` | A bounded reverse arc is being executed |
-| `Settle` | Zero-command cycles after the arc |
+| `Reverse` | A bounded reverse arc is being executed (simultaneously the selected reverse phase of a turn pair) |
+| `Settle` | Zero-command cycles after the reverse; the turn pair then enters `Forward` |
+| `Forward` | The forward arc of a turn pair is being executed |
 | `Exhausted` | Attempts used; every cycle reports `NoPath` until the map changes |
 
-The trigger is `LocalPlanBlocked`, or a `Valid` plan with no pose progress for
-`trigger_time_s`. Before reversing, the supervisor simulates five steering
-candidates (full left, full right, half left, half right, straight) backwards
-for `reverse_distance_m`. A candidate is accepted only when every one of its
-3-circle poses stays inside known `Free` cells and keeps
-`min_reverse_clearance_m`. The longest safe candidate wins; ties prefer more
-clearance. `Reverse` emits `Valid`, `v_cmd = -reverse_speed_mps`,
-`Reason::RecoveryReverse`. It never reverses into `Unknown`.
+The trigger is `LocalPlanBlocked`, `GoalApproachInfeasible`, or a `Valid` plan
+with no pose progress for `trigger_time_s`. A local block inside the approach
+zone (goal within `2 * min_turn_radius_m`) is treated as the turn case, because
+the car is too close to finish with a forward arc even though the TEB status is
+`LocalPlanBlocked` rather than `GoalApproachInfeasible`.
 
-Nominal acceptance runs must have no recovery event. A reverse command in a
-nominal run is a failure; the harness checks both `v_cmd < 0` and
-`Reason::RecoveryReverse`.
+Two recovery modes share the state machine:
+
+- **Back-out.** Five reverse steering candidates (full left, full right, half
+  left, half right, straight) are simulated backwards for
+  `reverse_distance_m`. A candidate is accepted only when every one of its
+  3-circle poses stays inside known `Free` cells and keeps
+  `min_reverse_clearance_m`. The longest safe candidate wins; ties prefer more
+  clearance. This is the fallback when no turn pair improves.
+- **Turn-around.** Reverse candidates are simulated, then a forward arc is
+  simulated from each reverse end at the opposite lock, half lock or straight.
+  The pair is accepted only if every pose of both arcs is in known `Free`
+  space at `min_reverse_clearance_m`. It is scored by final goal distance plus
+  `min_turn_radius_m * |heading error|`; the lowest score wins. A pair that does
+  not beat the current pose by `progress_epsilon_m` is discarded and the
+  back-out fallback runs.
+
+The selected reverse phase emits `Valid`, `v_cmd = -reverse_speed_mps`,
+`Reason::RecoveryReverse`; after `settle_cycles` the turn pair emits `Valid`,
+`v_cmd = MIN_SPEED_MPS`, `Reason::RecoveryForward`. Every phase checks the
+3-circle body against known `Free` cells; neither enters `Unknown`. The plan
+cache is invalidated when a pair starts and after each attempt. A snap-to-exact
+goal refinement invalidates the cache but does not abort the pair.
+
+Nominal acceptance runs must have no recovery event. A reverse command or
+`Reason::RecoveryForward` in a nominal run is a failure; the harness checks
+both. The `goal_abeam` scenario is the one intentional exception and must
+produce at least one command in each phase.
 
 ## 6. Goal resolution
 
