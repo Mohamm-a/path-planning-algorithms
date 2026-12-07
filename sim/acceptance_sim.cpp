@@ -65,12 +65,15 @@ constexpr std::size_t kTebHorizon = 12;
 constexpr std::size_t kTebIterations = 100;
 constexpr real kDefaultWGuide = 0.3F;
 constexpr real kDefaultWObstacle = 10.0F;
+constexpr real kTebLookahead_m = 0.8F;
+constexpr real kTebWProgress = 0.3F;
+constexpr real kTebWLookahead = 0.3F;
 // TEB aims this far outside each footprint circle radius. The hard safety gate
 // stays at the circle radius [FROM: user decision, current task]. 0.03 rather than 0.02:
 // see the note in wall_sim.cpp; 0.02 left the box/rrt run 20.6 mm inside its
 // target, and 0.05 broke the wall A* run.
 constexpr real kTebPlanningMargin_m = 0.03F;
-constexpr std::size_t kRrtMaxNodes = 1000;
+constexpr std::size_t kRrtMaxNodes = 4000;
 constexpr real kRrtStepSize_m = 0.30F;
 constexpr real kRrtGoalTolerance_m = 0.20F;
 constexpr real kRrtGoalBias = 0.05F;
@@ -143,6 +146,33 @@ const Box kRoomBoxes[] = {
 
 const Scenario kRoom{"box", -0.3F, -0.3F, 8.3F, 8.3F, Point2D{1.0F, 1.0F},
                      0.0F, Point2D{7.0F, 7.0F}, kRoomBoxes, 5, 900};
+
+// Box directly on the start-goal line in a 6 m x 4 m room. The gap above and
+// below the block is 1.6 m, so the only way through is a real detour.
+const Box kBoxPathBoxes[] = {
+    {-0.3F, -0.3F, 6.3F, 0.0F},
+    {-0.3F, 4.0F, 6.3F, 4.3F},
+    {-0.3F, -0.3F, 0.0F, 4.3F},
+    {6.0F, -0.3F, 6.3F, 4.3F},
+    {2.6F, 1.6F, 3.4F, 2.4F},
+};
+const Scenario kBoxPath{"box_path", -0.3F, -0.3F, 6.3F, 4.3F,
+                        Point2D{0.8F, 2.0F}, 0.0F, Point2D{5.2F, 2.0F},
+                        kBoxPathBoxes, 5, 700};
+
+// Goal 0.14 m from a box side: the exact goal fails the guide clearance, so
+// Core must snap the planning goal to a nearby clear cell while GoalReached
+// still uses the original goal.
+const Box kGoalNearBoxes[] = {
+    {-0.3F, -0.3F, 5.3F, 0.0F},
+    {-0.3F, 5.0F, 5.3F, 5.3F},
+    {-0.3F, -0.3F, 0.0F, 5.3F},
+    {5.0F, -0.3F, 5.3F, 5.3F},
+    {2.8F, 2.55F, 4.0F, 3.2F},
+};
+const Scenario kGoalNear{"goal_near", -0.3F, -0.3F, 5.3F, 5.3F,
+                         Point2D{0.7F, 2.35F}, 0.0F, Point2D{3.2F, 2.35F},
+                         kGoalNearBoxes, 5, 700};
 
 real wrap_angle(real a) {
     real t = std::fmod(a + kPi, real(2) * kPi);
@@ -284,11 +314,15 @@ teb::TebConfig make_teb_config() {
     tc.step_size = real(0.1);
     tc.fd_epsilon = real(1e-3);
     tc.w_guide = kDefaultWGuide;
+    tc.w_progress = kTebWProgress;
+    tc.w_lookahead = kTebWLookahead;
     tc.w_obstacle = kDefaultWObstacle;
     tc.w_speed = real(0.1);
     tc.w_accel = real(0.1);
     tc.w_steer_change = real(0.1);
     tc.planning_margin_m = kTebPlanningMargin_m;
+    tc.lookahead_distance_m = kTebLookahead_m;
+    tc.min_horizon_steps = std::min<std::size_t>(8, tc.horizon_steps);
     return tc;
 }
 
@@ -300,7 +334,28 @@ global_planner::GlobalPlannerConfig make_planner_config() {
     pc.rrt_goal_tolerance = kRrtGoalTolerance_m;
     pc.rrt_goal_bias = kRrtGoalBias;
     pc.rrt_seed = kRrtSeed;
+    pc.guide_clearance_m = static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+                           kTebPlanningMargin_m +
+                           real(0.5) * map::kCellResolution_m *
+                               std::sqrt(real(2));
+    pc.min_turn_radius_m = static_cast<real>(WHEELBASE_M) /
+                           std::tan(static_cast<real>(MAX_STEER_RAD));
+    pc.goal_snap_radius_m = real(0.15);
+    pc.goal_snap_hold_s = 1.0;
     return pc;
+}
+
+RecoveryConfig make_recovery_config() {
+    RecoveryConfig rc{};
+    rc.reverse_speed_mps = static_cast<real>(MAX_REVERSE_SPEED_MPS);
+    rc.reverse_distance_m = real(0.30);
+    rc.trigger_time_s = 2.0;
+    rc.progress_epsilon_m = real(0.05);
+    rc.max_attempts = 2;
+    rc.min_reverse_clearance_m = static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+                                 kTebPlanningMargin_m;
+    rc.settle_cycles = 2;
+    return rc;
 }
 
 // FNV-1a over the per-cycle status and cell. Comparing hashes across builds is
@@ -462,7 +517,8 @@ struct World {
         tws.field_index = teb_field_index.data();
 
         global_planner::WaypointBuffer wb{waypoints.data(), waypoints.size()};
-        return Core(tc, pc, fixed_map, slam_m, infl_m, comp_m, ws, tws, wb);
+        return Core(tc, pc, make_recovery_config(), fixed_map, slam_m, infl_m,
+                    comp_m, ws, tws, wb);
     }
 };
 
@@ -580,8 +636,18 @@ int run(const Scenario& sc, GlobalPlannerKind planner,
 
         if (out.status != Status::Valid) {
             std::printf(
-                "RESULT FAIL scenario=%s planner=%s reason=status cycle=%d status=%d\n",
-                sc.name, planner_name, k, static_cast<int>(out.status));
+                "RESULT FAIL scenario=%s planner=%s reason=status cycle=%d status=%d detail=%d\n",
+                sc.name, planner_name, k, static_cast<int>(out.status),
+                static_cast<int>(out.reason));
+            return 1;
+        }
+        // A nominal run must never invoke the Core recovery supervisor. Any
+        // reverse command, even a Valid one, is a failure here [FROM: user
+        // instruction, current task].
+        if (out.reason == Reason::RecoveryReverse || out.v_cmd < real(0)) {
+            std::printf(
+                "RESULT FAIL scenario=%s planner=%s reason=recovery_reverse cycle=%d detail=%d\n",
+                sc.name, planner_name, k, static_cast<int>(out.reason));
             return 1;
         }
 
@@ -605,6 +671,10 @@ int main(int argc, char** argv) {
         sc = &kCorridor;
     } else if (std::strcmp(scenario_name, "box") == 0) {
         sc = &kRoom;
+    } else if (std::strcmp(scenario_name, "box_path") == 0) {
+        sc = &kBoxPath;
+    } else if (std::strcmp(scenario_name, "goal_near") == 0) {
+        sc = &kGoalNear;
     } else {
         std::printf("RESULT FAIL invalid scenario argument '%s'\n", scenario_name);
         return 2;

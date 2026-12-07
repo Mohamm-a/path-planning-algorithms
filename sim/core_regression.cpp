@@ -66,10 +66,14 @@ struct Fixture {
         c.step_size = real(0.1);
         c.fd_epsilon = real(1e-3);
         c.w_guide = real(0.3);
+        c.w_progress = real(0.3);
+        c.w_lookahead = real(0.3);
         c.w_obstacle = real(10);
         c.w_speed = real(0.1);
         c.w_accel = real(0.1);
         c.w_steer_change = real(0.1);
+        c.lookahead_distance_m = real(0.8);
+        c.min_horizon_steps = std::min<std::size_t>(8, horizon);
         return c;
     }
 
@@ -81,12 +85,34 @@ struct Fixture {
         c.rrt_goal_tolerance = real(0.2);
         c.rrt_goal_bias = real(0.05);
         c.rrt_seed = 1;
+        c.guide_clearance_m = static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+                              real(0.03) +
+                              real(0.5) * map::kCellResolution_m *
+                                  std::sqrt(real(2));
+        c.min_turn_radius_m = static_cast<real>(WHEELBASE_M) /
+                              std::tan(static_cast<real>(MAX_STEER_RAD));
+        c.goal_snap_radius_m = real(0.15);
+        c.goal_snap_hold_s = 1.0;
+        return c;
+    }
+
+    RecoveryConfig recovery_config(double trigger_time_s = 2.0) const {
+        RecoveryConfig c{};
+        c.reverse_speed_mps = static_cast<real>(MAX_REVERSE_SPEED_MPS);
+        c.reverse_distance_m = real(0.30);
+        c.trigger_time_s = trigger_time_s;
+        c.progress_epsilon_m = real(0.05);
+        c.max_attempts = 2;
+        c.min_reverse_clearance_m = static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+                                    real(0.03);
+        c.settle_cycles = 2;
         return c;
     }
 
     Core make(std::size_t horizon = kHorizon, real* aliased_grad = nullptr,
               map::CellState* aliased_slam = nullptr,
-              std::size_t max_expansions = 10000) {
+              std::size_t max_expansions = 10000,
+              double recovery_trigger_s = 2.0) {
         global_planner::PlannerWorkspace ws{};
         ws.capacity = kCells;
         ws.g_cost = g.data();
@@ -115,7 +141,7 @@ struct Fixture {
         global_planner::GlobalPlannerConfig pc = planner_config();
         pc.max_expansions = max_expansions;
         return Core(
-            teb_config(horizon), pc,
+            teb_config(horizon), pc, recovery_config(recovery_trigger_s),
             map::GridMap{Point2D{0, 0}, kN, kN, fixed.data()},
             map::MutableGridMap{Point2D{0, 0}, kN, kN,
                                 aliased_slam == nullptr ? slam.data()
@@ -396,6 +422,107 @@ int test_unknown_traversal() {
     return ok ? 0 : 1;
 }
 
+// R9: the split configuration reasons name the failing stage, not a generic
+// ConfigInvalid.
+int test_reason_split() {
+    Fixture teb_fixture;
+    Core teb_core = teb_fixture.make(0);
+    if (teb_core.initialize() != Status::Valid) {
+        std::printf("R9 teb initialize failed\n");
+        return 1;
+    }
+    const Output teb_out = teb_core.step(snapshot(
+        1.0, Pose2D{2.0f, 2.0f, 0.0f}, Point2D{3.0f, 2.0f}, true));
+
+    Fixture planner_fixture;
+    Core planner_core = planner_fixture.make(kHorizon, nullptr, nullptr, 0);
+    if (planner_core.initialize() != Status::Valid) {
+        std::printf("R9 planner initialize failed\n");
+        return 1;
+    }
+    const Output planner_out = planner_core.step(snapshot(
+        1.0, Pose2D{2.0f, 2.0f, 0.0f}, Point2D{3.0f, 2.0f}, true));
+
+    const bool ok = teb_out.status == Status::Fault &&
+                    teb_out.reason == Reason::TebConfigInvalid &&
+                    planner_out.status == Status::Fault &&
+                    planner_out.reason == Reason::PlannerConfigInvalid;
+    std::printf("R9 reasons teb=%d planner=%d ok=%d\n",
+                static_cast<int>(teb_out.reason),
+                static_cast<int>(planner_out.reason), ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+// R10: a goal whose point is too close to an occupied region is snapped for
+// planning, while the original goal remains the GoalReached target.
+int test_goal_snap() {
+    Fixture f;
+    // Occupied block to the right of the requested goal at (3.0, 2.0). The
+    // exact goal is 0.05 m from the block; the nearest clear cell centre is
+    // within the 0.15 m snap radius.
+    for (std::size_t y = 36; y <= 44; ++y) {
+        for (std::size_t x = 65; x <= 67; ++x) {
+            f.fixed[y * kN + x] = map::CellState::Occupied;
+        }
+    }
+    Core core = f.make();
+    if (core.initialize() != Status::Valid) {
+        std::printf("R10 initialize failed\n");
+        return 1;
+    }
+    const Point2D goal{3.1f, 2.0f};
+    const Output out = core.step(
+        snapshot(1.0, Pose2D{2.0f, 2.0f, 0.0f}, goal, true));
+    // The exact goal is closer than the guide clearance; a Valid plan proves
+    // Core snapped the planning goal rather than passing the exact goal to the
+    // global planner, which would return GoalTooClose.
+    const bool ok = out.status == Status::Valid &&
+                    out.reason != Reason::GoalTooClose &&
+                    out.reason != Reason::GoalOccupied;
+    std::printf("R10 goal_snap status=%d reason=%d ok=%d\n",
+                static_cast<int>(out.status), static_cast<int>(out.reason),
+                ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+// R11: a locally blocked cycle spends the no-progress window and then emits a
+// bounded reverse arc into known Free space.
+int test_reverse_recovery() {
+    Fixture f;
+    Core core = f.make(kHorizon, nullptr, nullptr, 10000, 0.01);
+    if (core.initialize() != Status::Valid) {
+        std::printf("R11 initialize failed\n");
+        return 1;
+    }
+    const Point2D goal{3.0f, 2.0f};
+    const Pose2D pose{2.0f, 2.0f, 0.0f};
+    Output out = core.step(snapshot(1.0, pose, goal, true));
+    if (out.status != Status::Valid) {
+        std::printf("R11 first status=%d\n", static_cast<int>(out.status));
+        return 1;
+    }
+    // Insert a block in the caller-owned composed grid without changing the
+    // planner cache key, so the old guide still points through it and TEB is
+    // the stage that reports the block.
+    for (std::size_t y = 38; y <= 42; ++y) {
+        for (std::size_t x = 48; x <= 55; ++x) {
+            f.composed[y * kN + x] = map::CellState::Occupied;
+        }
+    }
+    out = core.step(snapshot(1.02, pose, goal, false));
+    const bool blocked = out.status == Status::NoPath;
+    out = core.step(snapshot(1.04, pose, goal, false));
+    out = core.step(snapshot(1.14, pose, goal, false));
+    const bool reversed = out.status == Status::Valid &&
+                          out.reason == Reason::RecoveryReverse &&
+                          out.v_cmd < real(0) && out.next_pose.x < pose.x;
+    std::printf("R11 reverse blocked=%d status=%d reason=%d v=%.3f x=%.3f ok=%d\n",
+                blocked ? 1 : 0, static_cast<int>(out.status),
+                static_cast<int>(out.reason), static_cast<double>(out.v_cmd),
+                static_cast<double>(out.next_pose.x), reversed ? 1 : 0);
+    return blocked && reversed ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -403,7 +530,8 @@ int main() {
                          test_teb_alias() + test_grid_alias() +
                          test_stale_timeouts() + test_occupied_goal() +
                          test_goal_reached() + test_budget_resume() +
-                         test_unknown_traversal();
+                         test_unknown_traversal() + test_reason_split() +
+                         test_goal_snap() + test_reverse_recovery();
     std::printf("RESULT %s failures=%d\n", failures == 0 ? "PASS" : "FAIL",
                 failures);
     return failures == 0 ? 0 : 1;

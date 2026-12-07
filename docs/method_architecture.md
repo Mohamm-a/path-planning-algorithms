@@ -23,6 +23,7 @@ The core is a drop-in C++ library for an Ackermann-constrained autonomous robot.
 | 1 | Odometry | `src/odometry.cpp` | Every cycle | Predicts the next pose from encoder speed and gyro yaw rate. |
 | 2 | Map manager | `src/map_manager.cpp` | On a new sweep | Updates the SLAM overlay from LiDAR, rebuilds inflation, composes the costmap, and rebuilds the clearance `DistanceField` when that composed grid changes. A repeated sweep reuses the existing map and field. |
 | 3 | Global planner manager | `src/global_planner_manager.cpp` | On demand | Produces a topological guide (waypoints) when the goal, map generation, or replan period changes. |
+| 3a | Core recovery supervisor | `src/core.cpp` | Every cycle after TEB | Detects a local block or zero progress and executes a bounded reverse arc through known `Free` cells; TEB itself is forward-only. |
 | 4 | TEB local planner | `src/teb_local_planner.cpp` | Every cycle | Optimizes speed and steering over a horizon under Ackermann limits, reading the pre-computed `DistanceField` from the map manager instead of building one. |
 | 5 | Output converter | `src/output_converter.cpp` | Every cycle | Builds the `Output` from the local plan. |
 
@@ -70,7 +71,7 @@ The body is a rectangle centred on the rear axle: longitudinal span
 
 | Consumer | Model | Why |
 |---|---|---|
-| Global planners | Inscribed half-width `ROBOT_WIDTH_M / 2` | The guide must fit through any gap the body can pass; a wider guide would reject valid corridors |
+| Global planners | `GlobalPlannerConfig::guide_clearance_m` (body radius + planning margin + one half-cell diagonal, 0.165 m for the approved values) | The guide must be trackable by TEB; the half-cell diagonal compensates for cell-centre map sampling |
 | TEB local planner | Three equal circles of radius `ROBOT_WIDTH_M / 2`, centres at rear cap, midpoint and front cap | Approximates the body without a single over-conservative circle; corners lie outside the circles |
 | Acceptance harness | The same three circles | Checks the physical body, not the guide |
 
@@ -79,28 +80,32 @@ search; TEB limits a step that starts in or enters `Unknown` to
 `UNKNOWN_SPEED_MPS`. `map::clearance()` therefore counts `Occupied` cells and
 the grid border only. [FROM: user approval, current task]
 
-When the pose is within `GOAL_TOLERANCE_M` of a finite goal, TEB returns
+When the pose is within `GOAL_TOLERANCE_M` of the original finite goal, TEB returns
 `GoalReached` with exactly zero speed and steering, and the output converter
 reports the current pose. The host may stop the goal. [FROM: user approval,
 current task]
 
+The global planner may receive a snapped planning goal, but `GoalReached` is
+always measured to the requested goal. The snap radius and hold are runtime
+config fields; see `docs/method_algorithms.md` §6.
+
 ## Configured physical values
 
-The 23 physical values are compile-time `#define`s in `include/core/placeholders.hpp` (for example `WHEELBASE_M`). They are approved and compiled in; every row is `RESOLVED` in `UNKNOWNS.md`.
+The 24 physical values are compile-time `#define`s in `include/core/placeholders.hpp` (for example `WHEELBASE_M`). Twenty-three are approved and compiled in; `MAX_REVERSE_SPEED_MPS` (PH-0030) is an open 0.10 m/s provisional value pending a CAD/motor measurement, and every other row is `RESOLVED` in `UNKNOWNS.md`.
 
 - Each value can be overridden with `-D` on the compiler command line or by defining it before the include.
 - Each value has a row in `UNKNOWNS.md` (`PH-xxxx`). Rows are append-only.
 - The approved values are part of the configuration, not runtime tunables.
 [FROM: include/core/placeholders.hpp, UNKNOWNS.md, AGENTS.md §6]
 
-Runtime tuning (planner weights, iteration counts, horizon) is passed as config structs. These have no defaults. The caller must supply every field.
-[FROM: include/core/stages/teb_local_planner.hpp]
+Runtime tuning (planner weights, iteration counts, horizon, guide clearance, goal snap and recovery limits) is passed as `TebConfig`, `GlobalPlannerConfig` and `RecoveryConfig`. These have no defaults. The caller must supply every field.
+[FROM: include/core/stages/teb_local_planner.hpp, include/core/stages/global_planner_manager.hpp, include/core/core.hpp]
 
 ## Startup guard
 
-`initialize()` returns `Status::Valid` only when all 23 configured values are in their valid physical range:
+`initialize()` returns `Status::Valid` only when all configured values are in their valid physical range:
 
-- `Fault` if any of these is not met: `WHEELBASE_M > 0`, `MAX_STEER_RAD > 0`, `MAX_SPEED_MPS > 0`, `SENSOR_STALE_TIMEOUT_S > 0`, `LIDAR_STALE_TIMEOUT_S > 0`, `INFLATION_RADIUS_M >= 0`, `MAP_RESOLUTION_M > 0`, `WHEEL_RADIUS_M > 0`, the three LiDAR mount values are finite, `LIDAR_MAX_RANGE_M > 0`, `GLOBAL_PLANNER_REPLAN_PERIOD_S > 0`, `ROBOT_WIDTH_M > 0`, `ROBOT_FRONT_EXTENT_M > 0`, `ROBOT_REAR_EXTENT_M > 0`, `ROBOT_FRONT_EXTENT_M + ROBOT_REAR_EXTENT_M >= ROBOT_WIDTH_M`, `GOAL_TOLERANCE_M > 0`, `MIN_SPEED_MPS > 0`, `UNKNOWN_SPEED_MPS >= MIN_SPEED_MPS`, `UNKNOWN_SPEED_MPS <= MAX_SPEED_MPS`, `MAX_ACCEL_MPS2 > 0`, `MAX_STEER_RATE_RADPS > 0`, `PATH_SMOOTH_MARGIN_M >= 0`, `PATH_SMOOTH_MAX_SEGMENT_M > 0`.
+- `Fault` if any of these is not met: `WHEELBASE_M > 0`, `MAX_STEER_RAD > 0`, `MAX_SPEED_MPS > 0`, `SENSOR_STALE_TIMEOUT_S > 0`, `LIDAR_STALE_TIMEOUT_S > 0`, `INFLATION_RADIUS_M >= 0`, `MAP_RESOLUTION_M > 0`, `WHEEL_RADIUS_M > 0`, the three LiDAR mount values are finite, `LIDAR_MAX_RANGE_M > 0`, `GLOBAL_PLANNER_REPLAN_PERIOD_S > 0`, `ROBOT_WIDTH_M > 0`, `ROBOT_FRONT_EXTENT_M > 0`, `ROBOT_REAR_EXTENT_M > 0`, `ROBOT_FRONT_EXTENT_M + ROBOT_REAR_EXTENT_M >= ROBOT_WIDTH_M`, `GOAL_TOLERANCE_M > 0`, `MIN_SPEED_MPS > 0`, `UNKNOWN_SPEED_MPS >= MIN_SPEED_MPS`, `UNKNOWN_SPEED_MPS <= MAX_SPEED_MPS`, `MAX_REVERSE_SPEED_MPS > 0`, `MAX_REVERSE_SPEED_MPS <= MAX_SPEED_MPS`, `MAX_ACCEL_MPS2 > 0`, `MAX_STEER_RATE_RADPS > 0`, `PATH_SMOOTH_MARGIN_M >= 0`, `PATH_SMOOTH_MAX_SEGMENT_M > 0`.
 - `Core::initialize()` stores the result. `step()` returns `Fault` until a `Valid` result is stored.
 
 The guard checks that a value is in range. It cannot check whether the value is physically correct.

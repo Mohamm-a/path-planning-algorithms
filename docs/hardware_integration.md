@@ -18,6 +18,9 @@ host measurements or the lidcar team's own estimates.
 | `step()` allocation | `std::vector` inside TEB | caller-owned `TebWorkspace`; no allocation in `step()` |
 | Slow LiDAR | every cycle age-checked, re-marked | `InputSnapshot::is_new_sweep` gates both |
 | No goal | not supported | NaN goal selects a straight reactive guide |
+| TEB speed box | symmetric, reverse possible | forward-only `[0, MAX_SPEED_MPS]`; reverse belongs to the Core recovery supervisor |
+| Reverse recovery | none | bounded arc into known `Free` cells, `MAX_REVERSE_SPEED_MPS` = PH-0030 |
+| Goal near obstacle | planner receives the raw goal | planning goal snaps up to 0.15 m to a clear cell; `GoalReached` still uses the original goal |
 | Output | pose only | `v_cmd` and `delta_cmd` added |
 | Pin you reviewed | `43025eb` | `760412d` (Phase B safety fixes; float is the supported build) |
 
@@ -96,7 +99,8 @@ current pose along the current heading, long enough for one TEB horizon at
 limit and obstacle clearance, so the local planner acts as a reactive obstacle
 avoider. The cycle stays `Valid` while every other check passes.
 
-The host chooses the mode per cycle. The no-goal cycle invalidates the cache,
+The host chooses the mode per cycle. TEB is forward-only in either mode; the
+no-goal guide never requests reverse. The no-goal cycle invalidates the cache,
 so a later finite goal with the same coordinates replans instead of reusing
 the straight-ahead guide. The guide waypoints must fit in the caller's
 `WaypointBuffer`.
@@ -241,8 +245,10 @@ The proposed `iterations = 20`, `horizon_steps = 6` option was added to
 of the three planner runs: A* returned `NoPath` at cycle 148, D*-Lite at cycle
 188, and RRT at cycle 106. It is therefore not reported as a recommended
 hardware setting. The default `wall_sim` configuration is 100 iterations and
-12 horizon steps; TEB caps the effective horizon at 10 when the guide is
-shorter than the configured horizon.
+12 horizon steps. TEB reduces the effective horizon by guide arc length, not
+waypoint count, with `min_horizon_steps` as the floor. No ESP32 timing is
+claimed for the new progress/lookahead/curvature work; see the TODO in
+`docs/method_embedded_decisions.md`.
 
 **TEB recommendation:** keep the verified 100-iteration, 12-step configuration
 (10 steps for short guides); do not ship the reduced 20/6 setting based on this
@@ -310,10 +316,9 @@ Two limits are worth stating plainly:
 With the former 0.30 m radius the wall scenario moved with the mode: A* 493 →
 450 cycles, and D*-Lite went from success at 492 cycles to out of cycles at 800
 [FROM: Phase B measurement, Task 5]. With the 3-circle footprint and the pinned
-command, A* reaches the goal in 513 cycles, RRT in 399, and D*-Lite exhausts the
-800-cycle cap (final 7.683037281, 6.665812016) [FROM: Phase B measurement,
-current task]. The wall is not the acceptance test; all six nominal acceptance
-runs pass in the pinned mode.
+command, all three planners reach the goal: A* in 381 cycles, D*-Lite in 376 and
+RRT in 386 [FROM: Phase B measurement, current task]. The wall is not the
+acceptance test; all twelve nominal acceptance runs pass in the pinned mode.
 
 > **Resolved — box / RRT under `-ffp-contract=off`.** With contraction off the
 > RRT tree differs, the guide rounds the block more tightly, and TEB's final
@@ -322,8 +327,8 @@ runs pass in the pinned mode.
 > circle — about 30 000 times one ULP. That is an optimizer limit, not a
 > rounding comparison, so no tolerance could be sized to absorb it. The
 > floor-feedback overhaul later replaced that circle with the 3-circle
-> footprint and the guide with the inscribed half-width; the nominal
-> `box/rrt` run now passes in 469 cycles with hash `BFA9C2CF` [FROM: Phase B
+> footprint and the guide with the trackable `guide_clearance_m`; the nominal
+> `box/rrt` run now passes in 332 cycles with hash `925793B5` [FROM: Phase B
 > measurement, current task].
 >
 > The cause is that the descent is **iteration-limited**: a probe at the failing
@@ -496,6 +501,7 @@ against your encoder convention.]
   storage alive for the lifetime of `Core`, and do not alias the four grids or
   the TEB arrays.
 - The four grids must share `origin`, `width` and `height`.
-- The 23 physical values are compiled in; override them only through a
+- The 24 physical values are compiled in, with PH-0030
+  (`MAX_REVERSE_SPEED_MPS`) still open at a provisional 0.10 m/s; override them only through a
   reviewed build. `initialize()` returns `Fault` if an override is outside its
   valid range, and `step()` refuses to run before a `Valid` `initialize()`.

@@ -81,3 +81,31 @@ so the wall run exercises unknown-space traversal as well as obstacle tracking.
 [FROM: user approval, current task]
 
 > **Note:** The sim uses the approved values compiled into `placeholders.hpp`; it does not pass any `-D` overrides. `initialize()` validates the configuration before the run starts. [FROM: include/core/placeholders.hpp]
+
+## Acceptance scenarios
+
+`sim/acceptance_sim.cpp` is the certification run. It uses the same ideal plant
+and requires every cycle to be `Valid`, the goal to be reached inside the cycle
+cap, and the 3-circle body to keep at least `kClearanceMargin` (0.05 m) from
+every obstacle. A negative command or `Reason::RecoveryReverse` in a nominal run
+is a failure.
+
+| Scenario | Geometry | What it exercises |
+|---|---|---|
+| `corridor` | 2 m wide, 5 m long straight corridor | Straight tracking, no recovery |
+| `box` | 8 m × 8 m room, 1.2 m block on the diagonal | Detour around a block |
+| `box_path` | 6 m × 4 m room, 0.8 m block directly on the start-goal line | Box-in-path detour with 1.6 m side gaps |
+| `goal_near` | 5 m × 5 m room, goal 0.20 m from an inflated block side | Goal snapping; original goal remains the GoalReached target |
+
+Nominal results with the approved values (`-O2`, `-ffp-contract=off`):
+
+| Scenario | A* | D*-Lite | RRT |
+|---|---|---|---|
+| `corridor` | pass, 162 cycles, hash `C2C2AC4D` | pass, 162, `C2C2AC4D` | pass, 162, `C2C2AC4D` |
+| `box` | pass, 296, `E8C3BBE5` | pass, 295, `D4F797A7` | pass, 332, `925793B5` |
+| `box_path` | pass, 153, `B2302DBF` | pass, 151, `3764D1E7` | pass, 170, `9B35C8ED` |
+| `goal_near` | pass, 79, `68A45907` | pass, 79, `68A45907` | pass, 83, `E206A277` |
+
+The wall baseline is not an acceptance test: it flips on sub-ULP differences.
+With the current code it succeeds for all three planners (A* 381 cycles,
+D*-Lite 376, RRT 386), but those counts are recorded, not certified.

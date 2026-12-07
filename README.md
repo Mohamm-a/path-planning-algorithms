@@ -1,7 +1,9 @@
 # core
 
 > **Status:** Core architecture complete and verified. Ready for physical robot integration.
-> All 23 physical values are approved and compiled in; see `UNKNOWNS.md`.
+> All 24 physical values are compiled in; `MAX_REVERSE_SPEED_MPS`
+> (PH-0030) is an open 0.10 m/s provisional value pending a CAD/motor
+> measurement, and the other 23 are resolved; see `UNKNOWNS.md`.
 
 A header-only-facade C++17 core for an Ackermann-constrained robot. The core is
 a deterministic blackbox with one `step()` call per control cycle. It has no
@@ -12,9 +14,13 @@ Pipeline per `step()`: odometry → map manager → global planner (on demand) �
 TEB local planner → output converter → status.
 
 The global planner is selectable per snapshot: A*, D*-Lite or RRT. All three
-return the same topological guide format and plan on the inscribed guide radius
-`ROBOT_WIDTH_M / 2`, while TEB enforces the full 3-circle body. Unknown cells
-are traversable, optimistically, at `UNKNOWN_SPEED_MPS`.
+return the same topological guide format and plan on
+`GlobalPlannerConfig::guide_clearance_m` (the TEB footprint radius plus its
+planning margin and one half-cell diagonal), while TEB enforces the full
+3-circle body. The guide is smoothed with the minimum turning radius and its
+corners are rounded into arcs where they fit. Unknown cells are traversable,
+optimistically, at `UNKNOWN_SPEED_MPS`. TEB is forward-only; reverse motion is
+produced only by the bounded Core recovery supervisor.
 
 ## Build
 
@@ -84,7 +90,7 @@ target_compile_definitions(core INTERFACE
 > itself) so every translation unit uses the same value. The installed package
 > has no CMake hook for this, so pass overrides when building the core.
 
-`initialize()` validates all 23 configured values and returns `Status::Fault`
+`initialize()` validates all configured values and returns `Status::Fault`
 if any is outside its physical domain. `Core::step()` refuses to run before a
 `Valid` `initialize()`. The approved values are compiled in; override them only
 through a reviewed change.
@@ -98,6 +104,7 @@ must stay valid for the lifetime of the `Core`. `Core` is not copyable.
 | --- | --- | --- |
 | `teb_config` | `teb::TebConfig` | TEB tuning. Must be supplied in full |
 | `planner_config` | `global_planner::GlobalPlannerConfig` | A*/D*-Lite expansion limit and RRT limits |
+| `recovery_config` | `RecoveryConfig` | Bounded reverse-recovery limits; separate from TEB |
 | `fixed_borders` | `map::GridMap` | Static map layer (read-only) |
 | `slam_overlay` | `map::MutableGridMap` | SLAM layer. Updated in place each cycle |
 | `inflation` | `map::MutableGridMap` | Inflation layer, written each cycle |
@@ -195,37 +202,39 @@ There are no silent fallbacks. A non-`Valid` status is always reported.
 | Reason | Meaning |
 | --- | --- |
 | `None` | No diagnosis; the normal value for `Valid` and `GoalReached` |
-| `NotInitialized`, `ConfigInvalid`, `DtMismatch`, `BufferInvalid` | Setup or interface failure |
+| `NotInitialized`, `DtMismatch`, `BufferInvalid`, `ConfigMutated` | Setup or interface failure |
+| `ConfigInvalid`, `GridInvalid`, `PlannerKindInvalid`, `PlannerConfigInvalid`, `PlannerWorkspaceInvalid`, `NoGoalGuideInvalid`, `TebConfigInvalid`, `TebHorizonInvalid`, `TebGridInvalid`, `RecoveryConfigInvalid`, `RrtStateInvalid` | Stage-specific configuration, geometry or workspace failure |
+| `GoalInvalid`, `PoseOutsideMap`, `GoalOutsideMap` | Goal/pose classification |
 | `SampleTimeInvalid`, `StalePose`, `StaleLidar`, `StaleEncoder`, `StaleGyro`, `StaleSteering` | Sensor freshness |
 | `OdometryInvalid`, `MapInvalid`, `GuideInvalid`, `PoseInvalid`, `StateInvalid` | Stage input failure |
 | `StartOccupied`, `GoalOccupied`, `StartTooClose`, `GoalTooClose`, `NoPath` | Global planning outcome |
 | `PlannerBudgetExhausted` | Expansion or node budget spent; A*/D*-Lite state is resumable |
 | `LocalPlanBlocked`, `NumericalFault` | TEB collision rejection or non-finite optimization result |
+| `RecoveryReverse`, `RecoveryBlocked`, `RecoveryExhausted`, `NoProgress` | Core recovery diagnosis; `RecoveryReverse` is the only Valid reverse command |
 
 ## Known limitations
 
-- **Corner stall.** The TEB local planner may stall (returning `Valid` status
-  with zero velocity) at tight corners if the physical turning radius is too
-  large for the maneuver. [ASSUMED: turning radius cause, not verified in code;
-  observed stall in `sim/README.md`]. While the speed bounds technically allow
-  negative values (reversing), the current gradient descent implementation does
-  not explicitly optimize for reverse maneuvers to escape local minima.
-  [FROM: `src/teb_local_planner.cpp`, fixed-iteration finite-difference projected
-  descent in `solve()`]
+- **Corner stall and recovery.** TEB is forward-only and may return
+  `LocalPlanBlocked` at a tight corner. Core then waits
+  `RecoveryConfig::trigger_time_s` without pose progress and tries a bounded
+  reverse arc, only through known `Free` cells. Exhaustion is reported as
+  `NoPath`, never silently hidden. Reverse speed is PH-0030, still provisional.
+  [FROM: `src/core.cpp`, `src/teb_local_planner.cpp`]
 - **D*-Lite path-shape allowance.** D*-Lite smoothing permits two extra cell
   steps over `PH-0022` for its cell-centre extraction. The clearance check is
   unchanged, but this is a D*-Lite-specific shaping assumption. See
   `sim/README.md` for the passing runs.
 - **No version file.** The installed package has no version file yet.
-- **Physical values.** All 23 values are resolved and compiled in. Overriding
-  them requires a rebuild; `initialize()` rejects out-of-range values.
+- **Physical values.** 23 values are resolved and `MAX_REVERSE_SPEED_MPS` is
+  open at a provisional 0.10 m/s. Overriding them requires a rebuild;
+  `initialize()` rejects out-of-range values.
 - **Footprint is provisional.** `ROBOT_WIDTH_M`, `ROBOT_FRONT_EXTENT_M` and
   `ROBOT_REAR_EXTENT_M` are approved floor-test dimensions, not a
   CAD measurement. A dimension change requires re-running the acceptance
   matrix.
-- **Wall baseline moved.** The 3-circle body and inscribed guide radius change
-  the historical wall outcome. The wall is a baseline, not an acceptance test;
-  see `sim/README.md`.
+- **Wall baseline moved.** The 3-circle body and guide clearance change the
+  historical wall outcome. The wall is a baseline, not an acceptance test; see
+  `sim/README.md`.
 
 ## Example
 
@@ -234,6 +243,7 @@ inputs and the approved configuration, so it returns `Valid`.
 
 ```cpp
 #include <cstddef>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -281,13 +291,33 @@ int main() {
     teb_cfg.step_size = 0.1;
     teb_cfg.fd_epsilon = 1e-3;  // above float rounding noise in the cost
     teb_cfg.w_guide = 1.0;
+    teb_cfg.w_progress = 0.3;
+    teb_cfg.w_lookahead = 0.3;
     teb_cfg.w_obstacle = 10.0;
     teb_cfg.w_speed = 0.1;
     teb_cfg.w_accel = 0.1;
     teb_cfg.w_steer_change = 0.1;
+    teb_cfg.lookahead_distance_m = 0.8;  // m; terminal anticipation
+    teb_cfg.min_horizon_steps = 8;       // >= 1 and <= horizon_steps
+    teb_cfg.planning_margin_m = 0.03;    // m; outside each footprint circle
 
     global_planner::GlobalPlannerConfig planner_cfg{};
     planner_cfg.max_expansions = 100000;
+    planner_cfg.guide_clearance_m = 0.165;  // body + margin + half cell diagonal
+    planner_cfg.min_turn_radius_m =
+        static_cast<real>(WHEELBASE_M) /
+        std::tan(static_cast<real>(MAX_STEER_RAD));
+    planner_cfg.goal_snap_radius_m = 0.15;
+    planner_cfg.goal_snap_hold_s = 1.0;
+
+    RecoveryConfig recovery_cfg{};
+    recovery_cfg.reverse_speed_mps = static_cast<real>(MAX_REVERSE_SPEED_MPS);
+    recovery_cfg.reverse_distance_m = 0.30;
+    recovery_cfg.trigger_time_s = 2.0;
+    recovery_cfg.progress_epsilon_m = 0.05;
+    recovery_cfg.max_attempts = 2;
+    recovery_cfg.min_reverse_clearance_m = 0.13;
+    recovery_cfg.settle_cycles = 2;
 
     // This example allocates only the A* scratch. To use D*-Lite, also fill
     // PlannerWorkspace::dstar; to use RRT, set max_nodes/rrt_step_size/
@@ -307,7 +337,7 @@ int main() {
     planner_ws.clearance_robot = clearance_robot.data();
     planner_ws.clearance_smooth = clearance_smooth.data();
 
-    Core core(teb_cfg, planner_cfg,
+    Core core(teb_cfg, planner_cfg, recovery_cfg,
               map::GridMap{Point2D{kOrigin, kOrigin}, N, N, fixed.data()},
               map::MutableGridMap{Point2D{kOrigin, kOrigin}, N, N, slam.data()},
               map::MutableGridMap{Point2D{kOrigin, kOrigin}, N, N, inflation.data()},

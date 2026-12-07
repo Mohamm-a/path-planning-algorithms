@@ -120,14 +120,21 @@ bool config_valid(const TebConfig& c) {
     // [FROM: user approval, current task].
     const bool target_ok =
         is_finite(c.target_speed) &&
-        std::fabs(c.target_speed) <= static_cast<real>(MAX_SPEED_MPS) &&
+        c.target_speed >= real(0) &&
+        c.target_speed <= static_cast<real>(MAX_SPEED_MPS) &&
         (c.target_speed == real(0) ||
-         std::fabs(c.target_speed) >= static_cast<real>(MIN_SPEED_MPS));
+         c.target_speed >= static_cast<real>(MIN_SPEED_MPS));
     return c.horizon_steps >= 1 && c.horizon_steps <= kMaxHorizonSteps &&
            is_finite(c.step_dt) && c.step_dt > 0.0 && target_ok &&
+           c.min_horizon_steps >= 1 &&
+           c.min_horizon_steps <= c.horizon_steps &&
            is_finite(c.step_size) && c.step_size > real(0) &&
            is_finite(c.fd_epsilon) && c.fd_epsilon > real(0) &&
+           is_finite(c.lookahead_distance_m) &&
+           c.lookahead_distance_m > real(0) &&
            is_non_negative(c.w_guide) && is_non_negative(c.w_obstacle) &&
+           is_non_negative(c.w_progress) &&
+           is_non_negative(c.w_lookahead) &&
            is_non_negative(c.w_speed) && is_non_negative(c.w_accel) &&
            is_non_negative(c.w_steer_change) &&
            is_non_negative(c.planning_margin_m);
@@ -143,45 +150,115 @@ bool grid_is_usable(const map::GridMap& g) {
     return is_finite(g.origin.x) && is_finite(g.origin.y);
 }
 
-// Squared distance from p to the segment a->b. The guide cost is squared, so
-// this path never takes a square root [FROM: Phase A approval, A7].
-real distance_sq_to_segment(Point2D p, Point2D a, Point2D b) {
-    const real vx = b.x - a.x;
-    const real vy = b.y - a.y;
-    const real len2 = vx * vx + vy * vy;
-    const real t =
-        len2 > real(0)
-            ? std::clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / len2, real(0), real(1))
-            : real(0);
-    const real dx = p.x - (a.x + t * vx);
-    const real dy = p.y - (a.y + t * vy);
-    return dx * dx + dy * dy;
-}
+// Projection of a point onto the guide, with its arc-length coordinate and the
+// segment that produced it. Projection starts at `start_segment`, so a
+// trajectory point cannot jump backwards along a folded guide. The search is
+// linear from that segment to the end; the guide is small and the warm start
+// and cost reuse the same projection [FROM: user approval, current task].
+struct GuideProjection {
+    real distance_sq;
+    real s;
+    std::size_t segment;
+};
 
-// Squared distance from p to the guide polyline. The guide has at least one
-// waypoint. A segment whose bounding box is already farther than the best
-// distance found cannot be the nearest one, so it is skipped before any
-// projection arithmetic [FROM: Phase A approval, A6].
-real distance_sq_to_guide(const global_planner::PointView& guide, Point2D p) {
+GuideProjection project_on_guide(const global_planner::PointView& guide,
+                                 Point2D p, std::size_t start_segment) {
+    if (guide.data == nullptr || guide.count == 0) {
+        return GuideProjection{kInf, real(0), 0};
+    }
     if (guide.count == 1) {
         const real dx = p.x - guide.data[0].x;
         const real dy = p.y - guide.data[0].y;
-        return dx * dx + dy * dy;
+        return GuideProjection{dx * dx + dy * dy, real(0), 0};
     }
-    real best = kInf;
+    const std::size_t last_segment = guide.count - 2;
+    const std::size_t first = std::min(start_segment, last_segment);
+    real cumulative = real(0);
+    for (std::size_t i = 0; i < first; ++i) {
+        const real dx = guide.data[i + 1].x - guide.data[i].x;
+        const real dy = guide.data[i + 1].y - guide.data[i].y;
+        cumulative += std::sqrt(dx * dx + dy * dy);
+    }
+    real best_sq = kInf;
+    real best_s = cumulative;
+    std::size_t best_segment = first;
+    real segment_start = cumulative;
+    for (std::size_t i = first; i <= last_segment; ++i) {
+        const Point2D a = guide.data[i];
+        const Point2D b = guide.data[i + 1];
+        const real vx = b.x - a.x;
+        const real vy = b.y - a.y;
+        const real len2 = vx * vx + vy * vy;
+        const real len = std::sqrt(len2);
+        real t = real(0);
+        if (len2 > real(0)) {
+            t = std::clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / len2,
+                           real(0), real(1));
+        }
+        const real dx = p.x - (a.x + t * vx);
+        const real dy = p.y - (a.y + t * vy);
+        const real d2 = dx * dx + dy * dy;
+        if (d2 < best_sq) {
+            best_sq = d2;
+            best_s = segment_start + t * len;
+            best_segment = i;
+        }
+        segment_start += len;
+    }
+    if (!std::isfinite(best_sq)) {
+        const Point2D a = guide.data[0];
+        const real dx = p.x - a.x;
+        const real dy = p.y - a.y;
+        return GuideProjection{dx * dx + dy * dy, real(0), 0};
+    }
+    return GuideProjection{best_sq, best_s, best_segment};
+}
+
+real guide_length(const global_planner::PointView& guide) {
+    real length = real(0);
+    for (std::size_t i = 0; i + 1 < guide.count; ++i) {
+        const real dx = guide.data[i + 1].x - guide.data[i].x;
+        const real dy = guide.data[i + 1].y - guide.data[i].y;
+        length += std::sqrt(dx * dx + dy * dy);
+    }
+    return length;
+}
+
+// Point and tangent heading at arc length s. At the end of the guide the last
+// non-degenerate segment heading is held.
+void point_at_s(const global_planner::PointView& guide, real s, Point2D& point,
+                real& heading) {
+    if (guide.data == nullptr || guide.count == 0) {
+        point = Point2D{real(0), real(0)};
+        heading = real(0);
+        return;
+    }
+    if (guide.count == 1) {
+        point = guide.data[0];
+        heading = real(0);
+        return;
+    }
+    real remaining = std::max(s, real(0));
+    real last_heading = real(0);
     for (std::size_t i = 0; i + 1 < guide.count; ++i) {
         const Point2D a = guide.data[i];
         const Point2D b = guide.data[i + 1];
-        const real ox = std::max(
-            {std::min(a.x, b.x) - p.x, real(0), p.x - std::max(a.x, b.x)});
-        const real oy = std::max(
-            {std::min(a.y, b.y) - p.y, real(0), p.y - std::max(a.y, b.y)});
-        if (ox * ox + oy * oy >= best) {
-            continue;
+        const real vx = b.x - a.x;
+        const real vy = b.y - a.y;
+        const real len = std::sqrt(vx * vx + vy * vy);
+        if (len > real(0)) {
+            last_heading = std::atan2(vy, vx);
+            if (remaining <= len) {
+                const real t = remaining / len;
+                point = Point2D{a.x + t * vx, a.y + t * vy};
+                heading = last_heading;
+                return;
+            }
+            remaining -= len;
         }
-        best = std::min(best, distance_sq_to_segment(p, a, b));
     }
-    return best;
+    point = guide.data[guide.count - 1];
+    heading = last_heading;
 }
 
 // Everything the cost and projection need, fixed for one solve() call.
@@ -195,6 +272,11 @@ struct Problem {
     Footprint body;               // 3-circle covering of the footprint
     const real* clearance_field;  // m; Occupied clearance at every cell centre
     real clear_gate;              // m; aimed radius plus half a cell diagonal
+    real guide_s0;                // m; start-pose arc length on the guide
+    real guide_length;            // m; total guide arc length
+    std::size_t guide_start_segment;  // segment containing the start pose
+    real lookahead_heading;       // rad; guide tangent at the lookahead point
+    real progress_speed;          // m/s; reference speed for progress targets
 };
 
 // True when the clearance field proves, without scanning, that the point is at
@@ -263,17 +345,31 @@ void rollout(const Problem& pr, const real* x, Pose2D* poses) {
 
 real total_cost(const Problem& pr, const real* x, Pose2D* poses) {
     const std::size_t n = pr.cfg.horizon_steps;
-    // Every footprint circle aims one margin outside its physical radius, so a
-    // plan that converges slightly inside its target still clears the body.
-    // The final gate in solve() is the physical check and stays at exactly the
-    // circle radius [FROM: user decision, current task].
-    const real aimed_radius = pr.body.radius + pr.cfg.planning_margin_m;
+    // Every footprint circle aims one planning margin plus one half-cell
+    // diagonal outside its physical radius. The half diagonal compensates for
+    // map::clearance() being sampled at cell centres: the true clearance of a
+    // point can be up to that much smaller than the cell-centre field reports
+    // [FROM: box/A* trace, current task].
+    const real aimed_radius = pr.clear_gate;
     rollout(pr, x, poses);
 
     real j = real(0);
+    const real dt = static_cast<real>(pr.cfg.step_dt);
+    GuideProjection previous{real(0), pr.guide_s0, pr.guide_start_segment};
     for (std::size_t k = 1; k <= n; ++k) {
         const Point2D p{poses[k].x, poses[k].y};
-        j += pr.cfg.w_guide * distance_sq_to_guide(pr.guide, p);
+        const GuideProjection projection =
+            project_on_guide(pr.guide, p, previous.segment);
+        // Progress is monotonic: a trajectory point may stay at the same arc
+        // length, but it cannot jump back to an earlier part of a folded
+        // guide [FROM: user approval, current task].
+        const real s = std::max(projection.s, previous.s);
+        const real s_ref = std::min(
+            pr.guide_s0 + pr.progress_speed * dt * static_cast<real>(k),
+            pr.guide_length);
+        j += pr.cfg.w_guide * projection.distance_sq +
+             pr.cfg.w_progress * (s - s_ref) * (s - s_ref);
+        previous = GuideProjection{projection.distance_sq, s, projection.segment};
         // The 3-circle covering is the collision model. Each circle is tested
         // independently, so a corner or a wall between circle centres cannot be
         // missed [FROM: user approval, current task].
@@ -292,6 +388,11 @@ real total_cost(const Problem& pr, const real* x, Pose2D* poses) {
             j += pr.cfg.w_obstacle * violation * violation;
         }
     }
+    if (n > 0 && pr.cfg.w_lookahead > real(0)) {
+        const real heading_error =
+            wrap_angle(poses[n].theta - pr.lookahead_heading);
+        j += pr.cfg.w_lookahead * heading_error * heading_error;
+    }
     for (std::size_t k = 0; k < n; ++k) {
         const real v = x[k];
         const real v_prev = k == 0 ? pr.v0 : x[k - 1];
@@ -306,18 +407,19 @@ real total_cost(const Problem& pr, const real* x, Pose2D* poses) {
     return j;
 }
 
-// Projects x onto the limits, in order. Each speed is clamped to the speed
-// box, the acceleration window around the previous speed, the minimum-speed
-// deadband and the unknown-space cap. Each steering angle is clamped to the
-// steering box and to the rate window around the previous angle. Both windows
-// contain the previous value, so the clamp bounds are ordered and the result is
-// always feasible.
+// Projects x onto the limits, in order. Each speed is clamped to the forward
+// speed box, the acceleration window around the previous speed, the
+// minimum-speed deadband and the unknown-space cap. Each steering angle is
+// clamped to the steering box and to the rate window around the previous angle.
+// Both windows contain the previous value, so the clamp bounds are ordered and
+// the result is always feasible.
 //
-// The deadband maps any nonzero speed below MIN_SPEED_MPS to MIN_SPEED_MPS when
-// the acceleration window can reach it, otherwise to zero. The command set is
-// {0} union [MIN_SPEED_MPS, MAX_SPEED_MPS], so the car is never asked for a
-// speed in the stall band [FROM: floor-test measurement and user approval,
-// current task].
+// TEB is forward-only: reverse is the Core recovery supervisor's job. The
+// deadband maps any nonzero forward speed below MIN_SPEED_MPS to MIN_SPEED_MPS
+// when the acceleration window can reach it, otherwise to zero. The command
+// set is {0} union [MIN_SPEED_MPS, MAX_SPEED_MPS], so the car is never asked
+// for a speed in the stall band [FROM: floor-test measurement and user
+// approval, current task].
 //
 // The unknown cap lowers a speed whose step starts in, or ends in, an Unknown
 // cell. It decelerates inside the acceleration window; if the window cannot
@@ -345,9 +447,11 @@ void project(const Problem& pr, real* x, Pose2D* poses) {
     }
 
     poses[0] = pr.start;
-    real v_prev = pr.v0;
+    // A measured negative speed can remain from a just-finished recovery; the
+    // first forward command is a stop, not a reverse request.
+    real v_prev = std::max(real(0), pr.v0);
     for (std::size_t k = 0; k < n; ++k) {
-        const real lo = std::max(-v_max, v_prev - dv_max);
+        const real lo = std::max(real(0), v_prev - dv_max);
         const real hi = std::min(v_max, v_prev + dv_max);
         real v = std::clamp(x[k], lo, hi);
 
@@ -365,14 +469,10 @@ void project(const Problem& pr, real* x, Pose2D* poses) {
             unknown_cell(pr, Point2D{next.x, next.y});
         if (unknown && v > v_unknown) {
             v = std::max(v_unknown, lo);
-        } else if (unknown && v < -v_unknown) {
-            v = std::min(-v_unknown, hi);
         }
 
         if (v > real(0) && v < v_min) {
             v = v_min <= hi ? v_min : real(0);
-        } else if (v < real(0) && v > -v_min) {
-            v = -v_min >= lo ? -v_min : real(0);
         }
 
         x[k] = v;
@@ -447,8 +547,11 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
                                  const TebConfig& config,
                                  TebWorkspace& workspace) const {
     // Placeholders and configuration. Invalid input is a Fault, never a fallback.
-    if (!placeholders_replaced() || !config_valid(config) || !grid_is_usable(costmap)) {
-        return invalid_plan(Status::Fault, Reason::ConfigInvalid);
+    if (!placeholders_replaced() || !config_valid(config)) {
+        return invalid_plan(Status::Fault, Reason::TebConfigInvalid);
+    }
+    if (!grid_is_usable(costmap)) {
+        return invalid_plan(Status::Fault, Reason::TebGridInvalid);
     }
 
     // Upstream status is propagated, so a stale or no-path input is not hidden.
@@ -499,24 +602,39 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     // limit].
     const real speed_limit =
         static_cast<real>(MAX_SPEED_MPS) * (real(1) + kInputTolerance);
+    const real reverse_limit =
+        static_cast<real>(MAX_REVERSE_SPEED_MPS) * (real(1) + kInputTolerance);
     const real steer_limit =
         static_cast<real>(MAX_STEER_RAD) * (real(1) + kInputTolerance);
-    if (std::fabs(odometry.forward_speed) > speed_limit ||
+    if (odometry.forward_speed > speed_limit ||
+        odometry.forward_speed < -reverse_limit ||
         std::fabs(snapshot.steering_angle) > steer_limit) {
         return invalid_plan(Status::Fault, Reason::StateInvalid);
     }
 
-    // A guide shorter than the configured preview cannot fill the horizon.
-    // Keep the previous 10-step horizon for that case instead of optimizing
-    // against guide points that do not exist yet [FROM: Phase B trace, short
-    // RRT guides; prior TEB horizon].
+    // Horizon by guide arc length, not by waypoint count. Waypoint count says
+    // nothing about physical length: a two-point guide can be 2 m long and a
+    // seven-point guide can be 0.2 m long [FROM: user approval, current task].
+    const real path_length = guide_length(guide.waypoints);
+    const real progress_speed =
+        std::max({std::fabs(config.target_speed),
+                  static_cast<real>(MIN_SPEED_MPS),
+                  std::fabs(odometry.forward_speed)});
+    const real step_distance =
+        progress_speed * static_cast<real>(config.step_dt);
     TebConfig effective = config;
-    if (guide.waypoints.count < effective.horizon_steps) {
-        effective.horizon_steps = std::min(effective.horizon_steps, std::size_t{10});
+    if (path_length <= real(0)) {
+        effective.horizon_steps = config.min_horizon_steps;
+    } else if (path_length <
+               step_distance * static_cast<real>(config.horizon_steps)) {
+        const std::size_t reduced = static_cast<std::size_t>(
+            std::ceil(path_length / step_distance));
+        effective.horizon_steps =
+            std::clamp(reduced, config.min_horizon_steps, config.horizon_steps);
     }
     const std::size_t n = effective.horizon_steps;
     if (n > (std::numeric_limits<std::size_t>::max() - 1) / 2) {
-        return invalid_plan(Status::Fault, Reason::ConfigInvalid);
+        return invalid_plan(Status::Fault, Reason::TebHorizonInvalid);
     }
     const std::size_t dim = 2 * n;
     const std::size_t poses = n + 1;
@@ -538,6 +656,14 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     const Footprint body = make_footprint();
     const real half_diag =
         real(0.5) * map::kCellResolution_m * std::sqrt(real(2));
+    const GuideProjection start_projection = project_on_guide(
+        guide.waypoints, Point2D{pose.x, pose.y}, 0);
+    const real lookahead_s =
+        std::min(start_projection.s + config.lookahead_distance_m, path_length);
+    Point2D lookahead_point{};
+    real lookahead_heading = real(0);
+    point_at_s(guide.waypoints, lookahead_s, lookahead_point, lookahead_heading);
+    (void)lookahead_point;  // only the terminal heading is costed
     const Problem pr{pose,
                      odometry.forward_speed,
                      snapshot.steering_angle,
@@ -546,7 +672,12 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
                      effective,
                      body,
                      field.values,
-                     body.radius + effective.planning_margin_m + half_diag};
+                     body.radius + effective.planning_margin_m + half_diag,
+                     start_projection.s,
+                     path_length,
+                     start_projection.segment,
+                     lookahead_heading,
+                     progress_speed};
 
     real* const x = workspace.x;
     real* const grad = workspace.grad;
@@ -554,9 +685,64 @@ LocalPlan TebLocalPlanner::solve(const InputSnapshot& snapshot,
     real* const cand = workspace.cand;
     Pose2D* const trial = workspace.trajectory;
 
-    // Start from the current speed and steering held constant over the horizon.
-    std::fill(x, x + n, odometry.forward_speed);
-    std::fill(x + n, x + dim, snapshot.steering_angle);
+    // Warm start from a pure-pursuit rollout along the guide. The first
+    // trajectory already turns toward the lookahead point, so the 100 fixed
+    // descent iterations refine a feasible shape instead of discovering the
+    // bend from a straight-line initial guess [FROM: user approval, current
+    // task].
+    const real dt = static_cast<real>(config.step_dt);
+    const real dv_max = static_cast<real>(MAX_ACCEL_MPS2) * dt;
+    const real dd_max = static_cast<real>(MAX_STEER_RATE_RADPS) * dt;
+    Pose2D warm_pose = pose;
+    real warm_s = start_projection.s;
+    std::size_t warm_segment = start_projection.segment;
+    real warm_v = std::max(real(0), odometry.forward_speed);
+    real warm_delta = snapshot.steering_angle;
+    for (std::size_t k = 0; k < n; ++k) {
+        const real target_s = std::min(
+            warm_s + config.lookahead_distance_m, path_length);
+        Point2D target{};
+        real target_heading = real(0);
+        point_at_s(guide.waypoints, target_s, target, target_heading);
+        (void)target_heading;
+        const real dx = target.x - warm_pose.x;
+        const real dy = target.y - warm_pose.y;
+        const real ld = std::hypot(dx, dy);
+        real delta_cmd = warm_delta;
+        if (ld > real(1e-4)) {
+            const real alpha = wrap_angle(std::atan2(dy, dx) - warm_pose.theta);
+            const real curvature = real(2) * std::sin(alpha) /
+                                   std::max(ld, real(1e-3));
+            delta_cmd = std::atan(curvature * static_cast<real>(WHEELBASE_M));
+            const real lo = std::max(-static_cast<real>(MAX_STEER_RAD),
+                                     warm_delta - dd_max);
+            const real hi = std::min(static_cast<real>(MAX_STEER_RAD),
+                                     warm_delta + dd_max);
+            delta_cmd = std::clamp(delta_cmd, lo, hi);
+        }
+        const real vlo = std::max(real(0), warm_v - dv_max);
+        const real vhi = std::min(static_cast<real>(MAX_SPEED_MPS),
+                                  warm_v + dv_max);
+        real v = std::clamp(config.target_speed, vlo, vhi);
+        if (v > real(0) && v < static_cast<real>(MIN_SPEED_MPS)) {
+            v = static_cast<real>(MIN_SPEED_MPS) <= vhi
+                    ? static_cast<real>(MIN_SPEED_MPS)
+                    : real(0);
+        }
+        x[k] = v;
+        x[n + k] = delta_cmd;
+        warm_pose = Pose2D{
+            warm_pose.x + v * std::cos(warm_pose.theta) * dt,
+            warm_pose.y + v * std::sin(warm_pose.theta) * dt,
+            wrap_angle(warm_pose.theta + v * std::tan(delta_cmd) /
+                                           static_cast<real>(WHEELBASE_M) * dt)};
+        const GuideProjection projection = project_on_guide(
+            guide.waypoints, Point2D{warm_pose.x, warm_pose.y}, warm_segment);
+        warm_s = std::max(warm_s, projection.s);
+        warm_segment = projection.segment;
+        warm_v = v;
+        warm_delta = delta_cmd;
+    }
     project(pr, x, trial);
 
     // Fixed-iteration projected descent. The step is halved when a candidate

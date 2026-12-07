@@ -2,10 +2,10 @@
 // core/stages/global_planner_manager.hpp.
 //
 // A*, D*-Lite and RRT share one clearance definition: every search and every
-// smoothed segment uses map::clearance() with exactly the inscribed guide
-// radius ROBOT_WIDTH_M / 2 (plus the optional smoothing margin). TEB uses the
-// same map::clearance() function but enforces the full 3-circle footprint, so
-// the guide stays topological while the local planner owns the physical body
+// smoothed segment uses map::clearance() with GlobalPlannerConfig::
+// guide_clearance_m, the TEB footprint radius plus planning margin and one
+// half-cell diagonal. TEB uses the same map::clearance() function but enforces
+// the full 3-circle footprint, so the guide is feasible for the local planner
 // [FROM: user approval, current task].
 //
 // Unknown cells are traversable by all three planners (optimistic unknown
@@ -32,12 +32,14 @@ using map::CellState;
 
 constexpr std::size_t kNoCell = std::numeric_limits<std::size_t>::max();
 
-// Inscribed guide radius: half the body width. The guide must fit through any
-// gap the body can pass, so it uses the narrowest cross-section; TEB then
-// checks the full 3-circle footprint along the guide [FROM: user approval,
-// current task].
-real guide_radius() {
-    return static_cast<real>(ROBOT_WIDTH_M) / real(2);
+// Clearance for the exact start and goal points. The full guide clearance is a
+// cell-centre search radius; the point itself only has to clear the physical
+// body plus one half-cell diagonal for map sampling. A start closer than the
+// guide radius is therefore still plannable, and TEB can drive away from it
+// [FROM: box/A* trace, current task].
+real point_check_radius() {
+    return static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+           real(0.5) * map::kCellResolution_m * std::sqrt(real(2));
 }
 
 // Numerical tolerances for decision boundaries [FROM: Phase A approval,
@@ -222,10 +224,9 @@ bool segment_cap_cells(real& cap_cells) {
 }
 
 // Every cell along the Bresenham line must have at least `radius` clearance.
-// The boundary is exactly the inscribed guide radius, measured by the same
+// The boundary is exactly guide_clearance_m, measured by the same
 // map::clearance() function TEB uses. The Bresenham walk preserves the existing
-// line-of-sight behaviour [FROM: user approval, clearance unification; guide
-// radius FROM: user approval, current task].
+// line-of-sight behaviour [FROM: user approval, current task].
 bool line_is_clear(const map::GridMap& grid, std::size_t from,
                    std::size_t to, real radius, real* cache) {
     if (!std::isfinite(radius) || radius < real(0)) {
@@ -241,14 +242,22 @@ bool line_is_clear(const map::GridMap& grid, std::size_t from,
     const long long sx = x < x1 ? 1 : -1;
     const long long sy = y < y1 ? 1 : -1;
     long long err = dx + dy;
+    bool first = true;
     for (;;) {
         const std::size_t cell = static_cast<std::size_t>(y) * grid.width +
                                  static_cast<std::size_t>(x);
-        if (inside_radius(cached_cell_clearance(grid, cell, radius, cache,
+        // The start cell is the point already validated by the caller. Its
+        // centre can be up to half a cell diagonal closer to an obstacle than
+        // the point, so re-checking it here can reject every edge out of a
+        // physically clear start. Every later cell is checked normally
+        // [FROM: box/A* trace, current task].
+        if (!first &&
+            inside_radius(cached_cell_clearance(grid, cell, radius, cache,
                                                 grid.width * grid.height),
                           radius)) {
             return false;
         }
+        first = false;
         if (x == x1 && y == y1) {
             return true;
         }
@@ -274,14 +283,40 @@ bool within_length(const map::GridMap& grid, std::size_t from, std::size_t to,
     return dx * dx + dy * dy <= max_cells * max_cells;
 }
 
+// A shortcut from `prev` through `cur` to `cand` must not require a turn tighter
+// than min_turn_radius. A circular arc of radius R between the two segments
+// needs a turn angle no larger than 2*asin(chord/(2R)); longer chords allow a
+// larger corner angle. This keeps the guide followable before arc rounding
+// [FROM: user approval, current task].
+bool turn_is_feasible(Point2D prev, Point2D cur, Point2D cand,
+                      real min_turn_radius) {
+    const real ux = cur.x - prev.x;
+    const real uy = cur.y - prev.y;
+    const real vx = cand.x - cur.x;
+    const real vy = cand.y - cur.y;
+    const real lu = std::sqrt(ux * ux + uy * uy);
+    const real lv = std::sqrt(vx * vx + vy * vy);
+    if (!(lu > real(0)) || !(lv > real(0))) {
+        return true;
+    }
+    const real cosine =
+        std::clamp((ux * vx + uy * vy) / (lu * lv), real(-1), real(1));
+    const real angle = std::acos(cosine);
+    const real chord = std::sqrt(vx * vx + vy * vy);
+    const real ratio = std::clamp(chord / (real(2) * min_turn_radius),
+                                  real(0), real(1));
+    return angle <= real(2) * std::asin(ratio) + real(1e-4);
+}
+
 // Greedy string pulling over chain[0 .. count), start first. From each kept
 // cell, jump to the farthest later cell reached by a clear line no longer than
-// `max_cells` (PH-0022). If none is clear, take the next cell, which is already
-// a valid grid step. Kept cells are written at an index <= the index last read,
-// so no unread entry is overwritten. Returns the new count.
+// `max_cells` (PH-0022) and by a turn the minimum radius can follow. If none is
+// clear, take the next cell, which is already a valid grid step. Kept cells are
+// written at an index <= the index last read, so no unread entry is overwritten.
+// Returns the new count.
 std::size_t smooth_chain(const map::GridMap& grid, std::size_t* chain,
                          std::size_t count, real radius, real max_cells,
-                         real* cache) {
+                         real min_turn_radius, real* cache) {
     if (count <= 2) {
         return count;
     }
@@ -291,7 +326,15 @@ std::size_t smooth_chain(const map::GridMap& grid, std::size_t* chain,
         std::size_t next = cur + 1;
         for (std::size_t j = count - 1; j > cur + 1; --j) {
             if (within_length(grid, chain[cur], chain[j], max_cells) &&
-                line_is_clear(grid, chain[cur], chain[j], radius, cache)) {
+                line_is_clear(grid, chain[cur], chain[j], radius, cache) &&
+                (cur == 0 ||
+                 turn_is_feasible(cell_centre(grid, chain[cur - 1] % grid.width,
+                                              chain[cur - 1] / grid.width),
+                                  cell_centre(grid, chain[cur] % grid.width,
+                                              chain[cur] / grid.width),
+                                  cell_centre(grid, chain[j] % grid.width,
+                                              chain[j] / grid.width),
+                                  min_turn_radius))) {
                 next = j;
                 break;
             }
@@ -300,6 +343,163 @@ std::size_t smooth_chain(const map::GridMap& grid, std::size_t* chain,
         cur = next;
     }
     return kept;
+}
+
+real wrap_to_pi(real angle) {
+    constexpr real kTwoPi = real(6.28318530717958647692);
+    constexpr real kPi = real(3.14159265358979323846);
+    while (angle > kPi) {
+        angle -= kTwoPi;
+    }
+    while (angle <= -kPi) {
+        angle += kTwoPi;
+    }
+    return angle;
+}
+
+struct ArcInfo {
+    bool ok = false;
+    Point2D center{};
+    real radius = real(0);
+    real start_angle = real(0);
+    real sweep = real(0);
+    std::size_t steps = 0;
+};
+
+Point2D arc_point(const ArcInfo& arc, std::size_t index) {
+    if (arc.steps == 0) {
+        return arc.center;
+    }
+    const real fraction =
+        static_cast<real>(index) / static_cast<real>(arc.steps);
+    const real angle = arc.start_angle + arc.sweep * fraction;
+    return Point2D{arc.center.x + arc.radius * std::cos(angle),
+                   arc.center.y + arc.radius * std::sin(angle)};
+}
+
+// Try to replace one polyline corner with a circular arc of radius R. The arc
+// must fit inside both adjacent segments, turn no more than 2.2 rad, stay in
+// the grid and keep the guide clearance at every sampled point. A rejected
+// corner is left untouched; TEB still checks the physical footprint there
+// [FROM: user approval, current task].
+ArcInfo make_arc(Point2D a, Point2D p, Point2D b, real radius,
+                 const map::GridMap& grid, real clearance) {
+    ArcInfo arc;
+    const real ux = p.x - a.x;
+    const real uy = p.y - a.y;
+    const real vx = b.x - p.x;
+    const real vy = b.y - p.y;
+    const real lu = std::sqrt(ux * ux + uy * uy);
+    const real lv = std::sqrt(vx * vx + vy * vy);
+    if (!(lu > real(1e-4)) || !(lv > real(1e-4))) {
+        return arc;
+    }
+    const real cosine =
+        std::clamp((ux * vx + uy * vy) / (lu * lv), real(-1), real(1));
+    const real angle = std::acos(cosine);
+    if (angle < real(0.05) || angle > real(2.2)) {
+        return arc;
+    }
+    const real tangent_distance = radius * std::tan(angle * real(0.5));
+    if (!std::isfinite(tangent_distance) ||
+        tangent_distance > real(0.45) * std::min(lu, lv)) {
+        return arc;
+    }
+    const real cross = ux * vy - uy * vx;
+    if (!(std::fabs(cross) > real(1e-6))) {
+        return arc;
+    }
+    const Point2D tangent_in{p.x - (ux / lu) * tangent_distance,
+                             p.y - (uy / lu) * tangent_distance};
+    const Point2D tangent_out{p.x + (vx / lv) * tangent_distance,
+                              p.y + (vy / lv) * tangent_distance};
+    const Point2D normal = cross > real(0)
+                               ? Point2D{-uy / lu, ux / lu}
+                               : Point2D{uy / lu, -ux / lu};
+    arc.center = Point2D{tangent_in.x + normal.x * radius,
+                         tangent_in.y + normal.y * radius};
+    arc.radius = radius;
+    arc.start_angle = std::atan2(tangent_in.y - arc.center.y,
+                                 tangent_in.x - arc.center.x);
+    const real end_angle = std::atan2(tangent_out.y - arc.center.y,
+                                      tangent_out.x - arc.center.x);
+    real sweep = wrap_to_pi(end_angle - arc.start_angle);
+    if (cross > real(0) && sweep < real(0)) {
+        sweep += real(6.28318530717958647692);
+    } else if (cross < real(0) && sweep > real(0)) {
+        sweep -= real(6.28318530717958647692);
+    }
+    if (!(std::fabs(sweep) > real(1e-4))) {
+        return arc;
+    }
+    const real steps_real =
+        std::ceil(std::fabs(sweep) * radius /
+                  (real(0.5) * map::kCellResolution_m));
+    arc.steps = static_cast<std::size_t>(std::clamp(
+        steps_real, real(2), real(12)));
+    arc.sweep = sweep;
+
+    if (!std::isfinite(arc.center.x) || !std::isfinite(arc.center.y)) {
+        return ArcInfo{};
+    }
+    for (std::size_t i = 0; i <= arc.steps; ++i) {
+        const Point2D q = arc_point(arc, i);
+        std::size_t ix = 0;
+        std::size_t iy = 0;
+        if (!point_to_cell(grid, q, ix, iy) ||
+            inside_radius(map::clearance(grid, q, clearance), clearance)) {
+            return ArcInfo{};
+        }
+    }
+    arc.ok = true;
+    return arc;
+}
+
+// Rounds every interior corner that fits, in place. The output can be longer
+// than the input, so the count is computed first and the points are written
+// backwards from the end; a write never passes an unread input point.
+Status round_guide_corners(const map::GridMap& grid, Point2D* points,
+                           std::size_t count, std::size_t capacity,
+                           real radius, real min_turn_radius,
+                           std::size_t& out_count) {
+    if (count < 3) {
+        out_count = count;
+        return Status::Valid;
+    }
+    if (count > (std::numeric_limits<std::size_t>::max() - 2) / 13) {
+        return Status::Fault;
+    }
+    std::size_t total = 2;
+    for (std::size_t i = 1; i + 1 < count; ++i) {
+        const ArcInfo arc =
+            make_arc(points[i - 1], points[i], points[i + 1],
+                     min_turn_radius, grid, radius);
+        total += arc.ok ? arc.steps + 1 : 1;
+    }
+    if (points == nullptr || total > capacity) {
+        return Status::Fault;
+    }
+
+    std::size_t write = total - 1;
+    points[write--] = points[count - 1];
+    Point2D next_original = points[count - 1];
+    for (std::size_t i = count - 1; i > 1; --i) {
+        const std::size_t index = i - 1;
+        const Point2D current_original = points[index];
+        const ArcInfo arc =
+            make_arc(points[index - 1], current_original, next_original,
+                     min_turn_radius, grid, radius);
+        if (!arc.ok) {
+            points[write--] = current_original;
+        } else {
+            for (std::size_t j = arc.steps + 1; j > 0; --j) {
+                points[write--] = arc_point(arc, j - 1);
+            }
+        }
+        next_original = current_original;
+    }
+    out_count = total;
+    return Status::Valid;
 }
 
 // Search state for one A* plan() call. Holds references to caller storage only.
@@ -587,6 +787,10 @@ bool dstar_process_changes(const map::GridMap& grid, PlannerWorkspace& ws,
     const long long window = static_cast<long long>(
         std::ceil((radius + half_diag) / map::kCellResolution_m));
 
+    // Extraction may leave its visited marks in this scratch array; clear them
+    // before using it for change deduplication [FROM: goal_near/dstar sweep
+    // trace, current task].
+    std::fill(d.dirty, d.dirty + cell_count, false);
     std::size_t dirty_count = 0;
     for (std::size_t i = 0; i < cell_count; ++i) {
         if (grid.cells[i] == d.previous_map[i]) {
@@ -726,12 +930,15 @@ Status dstar_compute_shortest_path(const map::GridMap& grid,
 // cell chain with the shared clearance.
 Status dstar_extract(const map::GridMap& grid, DStarWorkspace& d,
                      PlannerWorkspace& ws, WaypointBuffer& out, real radius,
-                     real smooth_radius, real max_segment_cells,
+                     real smooth_radius, real min_turn_radius,
+                     real max_segment_cells,
                      std::size_t& kept_out) {
     const std::size_t w = grid.width;
     const std::size_t cell_count = grid.width * grid.height;
+    std::fill(d.dirty, d.dirty + cell_count, false);
     std::size_t count = 0;
     std::size_t cur = d.start_cell;
+    d.dirty[cur] = true;
     ws.heap[count++] = cur;
     while (cur != d.goal_cell) {
         if (count >= cell_count) {
@@ -759,6 +966,13 @@ Status dstar_extract(const map::GridMap& grid, DStarWorkspace& d,
                 if (!std::isfinite(d.g_cost[n])) {
                     continue;
                 }
+                // A tie in the cost field must not make extraction revisit a
+                // cell. The dirty array is scratch here; process_changes clears
+                // it before its next use [FROM: goal_near/dstar sweep trace,
+                // current task].
+                if (d.dirty[n]) {
+                    continue;
+                }
                 if (!line_is_clear(grid, cur, n, radius, ws.clearance_robot)) {
                     continue;
                 }
@@ -781,6 +995,7 @@ Status dstar_extract(const map::GridMap& grid, DStarWorkspace& d,
             return Status::NoPath;
         }
         cur = best_cell;
+        d.dirty[cur] = true;
         ws.heap[count++] = cur;
     }
 
@@ -793,7 +1008,8 @@ Status dstar_extract(const map::GridMap& grid, DStarWorkspace& d,
     // [ASSUMED: D*-Lite-only smoothing allowance, not PH-0022 itself]
     const std::size_t kept =
         smooth_chain(grid, ws.heap, count, smooth_radius,
-                     max_segment_cells + real(2), ws.clearance_smooth);
+                     max_segment_cells + real(2), min_turn_radius,
+                     ws.clearance_smooth);
     for (std::size_t i = 0; i < kept; ++i) {
         const std::size_t cell = ws.heap[i];
         out.data[i] = cell_centre(grid, cell % w, cell / w);
@@ -835,40 +1051,49 @@ public:
         // unreplaced until initialize() passes.
         if (!std::isfinite(map::kCellResolution_m) ||
             !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::GridInvalid, none};
         }
         if (config.max_expansions == 0) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
-        const real robot_radius = guide_radius();
+        const real robot_radius = config.guide_clearance_m;
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
         if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
+            !std::isfinite(config.min_turn_radius_m) ||
+            !(config.min_turn_radius_m > real(0)) ||
             !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         // Smoothed segment cap (PH-0022).
         real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         const std::size_t w = map.width;
         const std::size_t h = map.height;
         const std::size_t cell_count = w * h;
         if (!workspace_is_usable(ws, cell_count)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerWorkspaceInvalid,
+                               none};
         }
 
         std::size_t sx = 0;
         std::size_t sy = 0;
         std::size_t gx = 0;
         std::size_t gy = 0;
-        if (!point_to_cell(map, start, sx, sy) ||
-            !point_to_cell(map, goal, gx, gy)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+        if (!point_to_cell(map, start, sx, sy)) {
+            return GlobalGuide{Status::Fault, Reason::PoseOutsideMap, none};
+        }
+        if (!point_to_cell(map, goal, gx, gy)) {
+            return GlobalGuide{Status::Fault, Reason::GoalOutsideMap, none};
         }
         const std::size_t start_cell = sy * w + sx;
         const std::size_t goal_cell = gy * w + gx;
@@ -882,10 +1107,12 @@ public:
         }
         // The physical start and goal must clear the guide radius TEB uses for
         // its own start state.
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, start, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
         }
-        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, goal, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
@@ -1003,13 +1230,20 @@ public:
         }
         const std::size_t kept = smooth_chain(
             map, ws.heap, count, smooth_radius, max_segment_cells,
-            ws.clearance_smooth);
+            config.min_turn_radius_m, ws.clearance_smooth);
         for (std::size_t i = 0; i < kept; ++i) {
             const std::size_t cell = ws.heap[i];
             out.data[i] = cell_centre(map, cell % w, cell / w);
         }
+        std::size_t rounded = kept;
+        const Status round_status = round_guide_corners(
+            map, out.data, kept, out.capacity, smooth_radius,
+            config.min_turn_radius_m, rounded);
+        if (round_status != Status::Valid) {
+            return GlobalGuide{round_status, Reason::BufferInvalid, none};
+        }
         return GlobalGuide{Status::Valid, Reason::None,
-                           PointView{out.data, kept}};
+                           PointView{out.data, rounded}};
     }
 };
 
@@ -1024,30 +1258,37 @@ public:
 
         if (!std::isfinite(map::kCellResolution_m) ||
             !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::GridInvalid, none};
         }
         if (config.max_expansions == 0) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
-        const real robot_radius = guide_radius();
+        const real robot_radius = config.guide_clearance_m;
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
         if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
+            !std::isfinite(config.min_turn_radius_m) ||
+            !(config.min_turn_radius_m > real(0)) ||
             !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
 
         const std::size_t w = map.width;
         const std::size_t cell_count = map.width * map.height;
         if (!dstar_workspace_is_usable(ws, cell_count)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerWorkspaceInvalid,
+                               none};
         }
         clear_clearance_caches(ws, cell_count);
 
@@ -1055,9 +1296,11 @@ public:
         std::size_t sy = 0;
         std::size_t gx = 0;
         std::size_t gy = 0;
-        if (!point_to_cell(map, start, sx, sy) ||
-            !point_to_cell(map, goal, gx, gy)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+        if (!point_to_cell(map, start, sx, sy)) {
+            return GlobalGuide{Status::Fault, Reason::PoseOutsideMap, none};
+        }
+        if (!point_to_cell(map, goal, gx, gy)) {
+            return GlobalGuide{Status::Fault, Reason::GoalOutsideMap, none};
         }
         const std::size_t start_cell = sy * w + sx;
         const std::size_t goal_cell = gy * w + gx;
@@ -1069,10 +1312,12 @@ public:
         if (map.cells[goal_cell] == CellState::Occupied) {
             return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
         }
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, start, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
         }
-        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, goal, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
@@ -1103,35 +1348,54 @@ public:
         if (map.cells[goal_cell] == CellState::Occupied) {
             return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
         }
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, start, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
         }
-        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, goal, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
-        const Status search = dstar_compute_shortest_path(
+        Status search = dstar_compute_shortest_path(
             map, d, config.max_expansions, robot_radius, ws.clearance_robot);
+        if (search == Status::NoPath) {
+            // The persistent field can be left inconsistent by a map update
+            // that changes a cost tie. A fresh deterministic search is a retry,
+            // not a fallback: it either finds a route or proves none exists
+            // [FROM: goal_near/dstar sweep trace, current task].
+            dstar_initialize(map, ws, start_cell, goal_cell);
+            search = dstar_compute_shortest_path(
+                map, d, config.max_expansions, robot_radius,
+                ws.clearance_robot);
+        }
         if (search != Status::Valid) {
             const Reason reason = search == Status::PlannerTimeout
                                       ? Reason::PlannerBudgetExhausted
                                       : search == Status::NoPath
                                             ? Reason::NoPath
-                                            : Reason::ConfigInvalid;
+                                            : Reason::NumericalFault;
             return GlobalGuide{search, reason, none};
         }
         std::size_t kept = 0;
         const Status extracted =
             dstar_extract(map, d, ws, out, robot_radius, smooth_radius,
-                          max_segment_cells, kept);
+                          config.min_turn_radius_m, max_segment_cells, kept);
         if (extracted != Status::Valid) {
             return GlobalGuide{extracted,
                                extracted == Status::NoPath ? Reason::NoPath
                                                            : Reason::BufferInvalid,
                                none};
         }
+        std::size_t rounded = kept;
+        const Status round_status = round_guide_corners(
+            map, out.data, kept, out.capacity, smooth_radius,
+            config.min_turn_radius_m, rounded);
+        if (round_status != Status::Valid) {
+            return GlobalGuide{round_status, Reason::BufferInvalid, none};
+        }
         return GlobalGuide{Status::Valid, Reason::None,
-                           PointView{out.data, kept}};
+                           PointView{out.data, rounded}};
     }
 };
 
@@ -1146,7 +1410,7 @@ public:
 
         if (!std::isfinite(map::kCellResolution_m) ||
             !(map::kCellResolution_m > real(0)) || !grid_is_usable(map)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::GridInvalid, none};
         }
         if (config.max_nodes == 0 || !std::isfinite(config.rrt_step_size) ||
             !(config.rrt_step_size > real(0)) ||
@@ -1155,25 +1419,32 @@ public:
             !std::isfinite(config.rrt_goal_bias) ||
             config.rrt_goal_bias < real(0) || config.rrt_goal_bias > real(1) ||
             config.rrt_seed == 0) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
-        const real robot_radius = guide_radius();
+        const real robot_radius = config.guide_clearance_m;
         const real smooth_margin = PATH_SMOOTH_MARGIN_M;
         if (!std::isfinite(robot_radius) || !(robot_radius > real(0)) ||
+            !std::isfinite(config.min_turn_radius_m) ||
+            !(config.min_turn_radius_m > real(0)) ||
             !std::isfinite(smooth_margin) || smooth_margin < real(0)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         const real smooth_radius = robot_radius + smooth_margin;
         if (!std::isfinite(smooth_radius)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         real max_segment_cells = real(0);
         if (!segment_cap_cells(max_segment_cells)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerConfigInvalid,
+                               none};
         }
         if (!rrt_workspace_is_usable(ws, config.max_nodes,
                                      map.width * map.height)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+            return GlobalGuide{Status::Fault, Reason::PlannerWorkspaceInvalid,
+                               none};
         }
         clear_clearance_caches(ws, map.width * map.height);
 
@@ -1181,9 +1452,11 @@ public:
         std::size_t sy = 0;
         std::size_t gx = 0;
         std::size_t gy = 0;
-        if (!point_to_cell(map, start, sx, sy) ||
-            !point_to_cell(map, goal, gx, gy)) {
-            return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+        if (!point_to_cell(map, start, sx, sy)) {
+            return GlobalGuide{Status::Fault, Reason::PoseOutsideMap, none};
+        }
+        if (!point_to_cell(map, goal, gx, gy)) {
+            return GlobalGuide{Status::Fault, Reason::GoalOutsideMap, none};
         }
         const std::size_t w = map.width;
         const std::size_t start_cell = sy * w + sx;
@@ -1196,10 +1469,12 @@ public:
         if (map.cells[goal_cell] == CellState::Occupied) {
             return GlobalGuide{Status::NoPath, Reason::GoalOccupied, none};
         }
-        if (inside_radius(map::clearance(map, start, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, start, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::StartTooClose, none};
         }
-        if (inside_radius(map::clearance(map, goal, robot_radius), robot_radius)) {
+        if (inside_radius(map::clearance(map, goal, point_check_radius()),
+                          point_check_radius())) {
             return GlobalGuide{Status::NoPath, Reason::GoalTooClose, none};
         }
 
@@ -1368,7 +1643,8 @@ public:
             std::size_t ax = 0;
             std::size_t ay = 0;
             if (!point_to_cell(map, anchor_point, ax, ay)) {
-                return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+                return GlobalGuide{Status::Fault, Reason::RrtStateInvalid,
+                                   none};
             }
             const std::size_t anchor_cell = ay * w + ax;
             for (std::size_t j = path_count - 1; j > anchor; --j) {
@@ -1405,7 +1681,8 @@ public:
             std::size_t ix = 0;
             std::size_t iy = 0;
             if (!point_to_cell(map, p, ix, iy)) {
-                return GlobalGuide{Status::Fault, Reason::ConfigInvalid, none};
+                return GlobalGuide{Status::Fault, Reason::RrtStateInvalid,
+                                   none};
             }
             const std::size_t cell = iy * w + ix;
             if (cell_count == 0 || ws.heap[cell_count - 1] != cell) {
@@ -1422,13 +1699,20 @@ public:
 
         const std::size_t kept = smooth_chain(
             map, ws.heap, cell_count, smooth_radius, max_segment_cells,
-            ws.clearance_smooth);
+            config.min_turn_radius_m, ws.clearance_smooth);
         for (std::size_t i = 0; i < kept; ++i) {
             const std::size_t cell = ws.heap[i];
             out.data[i] = cell_centre(map, cell % w, cell / w);
         }
+        std::size_t rounded = kept;
+        const Status round_status = round_guide_corners(
+            map, out.data, kept, out.capacity, smooth_radius,
+            config.min_turn_radius_m, rounded);
+        if (round_status != Status::Valid) {
+            return GlobalGuide{round_status, Reason::BufferInvalid, none};
+        }
         return GlobalGuide{Status::Valid, Reason::None,
-                           PointView{out.data, kept}};
+                           PointView{out.data, rounded}};
     }
 };
 
@@ -1439,7 +1723,7 @@ public:
     GlobalGuide plan(Point2D, Point2D, map::GridMap, std::uint64_t,
                      const GlobalPlannerConfig&, PlannerWorkspace&,
                      WaypointBuffer&) const override {
-        return GlobalGuide{Status::Fault, Reason::ConfigInvalid,
+        return GlobalGuide{Status::Fault, Reason::PlannerKindInvalid,
                            PointView{nullptr, 0}};
     }
 };

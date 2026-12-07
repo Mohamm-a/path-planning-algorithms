@@ -115,15 +115,16 @@
 // enforces that. The circles span the body length and the full width on the
 // centreline; the rectangle's corners lie outside them, which is the accepted
 // 3-circle approximation [ASSUMED: corner coverage is not required].
-// The global guide uses the inscribed half-width ROBOT_WIDTH_M / 2, so the
-// guide stays topological while TEB checks all three body circles.
+// The global guide uses GlobalPlannerConfig::guide_clearance_m (body radius +
+// planning margin + one half-cell diagonal), so the guide is trackable while
+// TEB checks all three body circles at the physical radius.
 // [TODO: measure from CAD] PH-0024 to PH-0026 are provisional floor-test
 // dimensions; the hardware team resolves them on the next floor test.
 // [FROM: user decision, current task]
 
 // PH-0024: overall body width. Unit: m; the lateral half-width is half this.
-// Affects: TEB local planner (3-circle footprint) and global planners
-// (inscribed guide radius).
+// Affects: TEB local planner (3-circle footprint) and the global planner
+// guide-clearance calculation.
 #ifndef ROBOT_WIDTH_M
 #define ROBOT_WIDTH_M 0.20F
 #endif
@@ -164,6 +165,16 @@
 #define UNKNOWN_SPEED_MPS 0.1F
 #endif
 
+// PH-0030: maximum reverse speed. Unit: m/s. Reverse is performed only by the
+// Core recovery supervisor, never by normal TEB tracking. The value is a
+// provisional floor-test limit and is not the same as MAX_SPEED_MPS.
+// [TODO: measure from CAD/motor] The hardware team measures the safe reverse
+// speed on the car; this value is not a CAD dimension.
+// Affects: Core recovery supervisor (reverse arc speed).
+#ifndef MAX_REVERSE_SPEED_MPS
+#define MAX_REVERSE_SPEED_MPS 0.10F
+#endif
+
 // PH-0019: maximum longitudinal acceleration magnitude. Unit: m/s^2.
 // Affects: TEB local planner (acceleration limit).
 #ifndef MAX_ACCEL_MPS2
@@ -176,19 +187,18 @@
 #define MAX_STEER_RATE_RADPS (3.14159265358979323846 / 3.0)
 #endif
 
-// PH-0021: clearance margin added to the inscribed guide radius
-// (ROBOT_WIDTH_M / 2) when the global planner smooths its path. Unit: m.
+// PH-0021: clearance margin added to GlobalPlannerConfig::guide_clearance_m
+// when the global planner smooths its path. Unit: m.
 //
-// 0.0 means the guide is smoothed down to exactly ROBOT_WIDTH_M / 2.
+// 0.0 means the guide is smoothed down to exactly guide_clearance_m.
 //
 // A 0.05 m margin (one cell) was evaluated against the box/rrt
 // -ffp-contract=off failure and reverted: it left that failure unchanged at
 // cycle 303 and made box/astar fail at cycle 156 in the contraction-on builds.
 // The rejected trajectory missed the radius by 1.03 mm, not by 1 ULP, so a
 // smoother margin cannot reach it. The lever is TEB's own planning clearance,
-// not the guide's [FROM: Phase B trace, current task]. The guide radius is now
-// the inscribed half-width, so this margin widens the guide only; TEB enforces
-// the physical 3-circle body.
+// not the guide's [FROM: Phase B trace, current task]. This margin widens the
+// guide only; TEB enforces the physical 3-circle body.
 // Affects: global planner (A*, D*-Lite and RRT path smoothing clearance).
 #ifndef PATH_SMOOTH_MARGIN_M
 #define PATH_SMOOTH_MARGIN_M 0.0

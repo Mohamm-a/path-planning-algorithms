@@ -222,11 +222,15 @@ teb::TebConfig make_teb_config(real target_speed, real w_guide, real w_obstacle,
     // resolution at the cost's magnitude [ASSUMED: 1e-3, the usual float FD step].
     tc.fd_epsilon = real(1e-3);
     tc.w_guide = w_guide;
+    tc.w_progress = real(0.3);
+    tc.w_lookahead = real(0.3);
     tc.w_obstacle = w_obstacle;
     tc.w_speed = real(0.1);
     tc.w_accel = real(0.1);
     tc.w_steer_change = real(0.1);
     tc.planning_margin_m = kTebPlanningMargin_m;
+    tc.lookahead_distance_m = real(0.8);
+    tc.min_horizon_steps = std::min<std::size_t>(8, horizon);
     return tc;
 }
 
@@ -238,7 +242,28 @@ global_planner::GlobalPlannerConfig make_planner_config() {
     pc.rrt_goal_tolerance = kRrtGoalTolerance_m;
     pc.rrt_goal_bias = kRrtGoalBias;
     pc.rrt_seed = kRrtSeed;
+    pc.guide_clearance_m = static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+                           kTebPlanningMargin_m +
+                           real(0.5) * map::kCellResolution_m *
+                               std::sqrt(real(2));
+    pc.min_turn_radius_m = static_cast<real>(WHEELBASE_M) /
+                           std::tan(static_cast<real>(MAX_STEER_RAD));
+    pc.goal_snap_radius_m = real(0.15);
+    pc.goal_snap_hold_s = 1.0;
     return pc;
+}
+
+RecoveryConfig make_recovery_config() {
+    RecoveryConfig rc{};
+    rc.reverse_speed_mps = static_cast<real>(MAX_REVERSE_SPEED_MPS);
+    rc.reverse_distance_m = real(0.30);
+    rc.trigger_time_s = 2.0;
+    rc.progress_epsilon_m = real(0.05);
+    rc.max_attempts = 2;
+    rc.min_reverse_clearance_m = static_cast<real>(ROBOT_WIDTH_M) / real(2) +
+                                 kTebPlanningMargin_m;
+    rc.settle_cycles = 2;
+    return rc;
 }
 
 // Owns every caller-side buffer so the Core's views stay valid.
@@ -373,7 +398,8 @@ struct World {
         tws.field_index = teb_field_index.data();
 
         global_planner::WaypointBuffer wb{waypoints.data(), waypoints.size()};
-        return Core(tc, pc, fixed_map, slam_m, infl_m, comp_m, ws, tws, wb);
+        return Core(tc, pc, make_recovery_config(), fixed_map, slam_m, infl_m,
+                    comp_m, ws, tws, wb);
     }
 };
 
@@ -541,7 +567,9 @@ int main(int argc, char** argv) {
         timer.max_s = std::max(timer.max_s, step_s);
         ++timer.steps;
         if (out.status != Status::Valid) {
-            std::printf("RESULT FAIL status %d at cycle %d\n", static_cast<int>(out.status), k);
+            std::printf("RESULT FAIL status %d detail %d at cycle %d\n",
+                        static_cast<int>(out.status),
+                        static_cast<int>(out.reason), k);
             return 1;
         }
 

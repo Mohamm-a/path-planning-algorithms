@@ -65,7 +65,7 @@ The commands come from the local plan, not from a conversion of `next_pose`. The
 | `StaleSensor` | A checked fast-sensor sample is older than `SENSOR_STALE_TIMEOUT_S`, or a newly delivered LiDAR sweep is older than `LIDAR_STALE_TIMEOUT_S`. |
 | `PlannerTimeout` | A* or D*-Lite exhausts `GlobalPlannerConfig::max_expansions`, or RRT exhausts `max_nodes`. A*/D*-Lite keep their search state and resume on the next call. |
 | `Fault` | Core not initialized, a non-finite pose or sensor time in the future, `teb_config.step_dt` not equal to `snapshot.dt`, an out-of-range configured value, no sweep ever mapped, or any invalid stage input. |
-| `GoalReached` | The pose is within `GOAL_TOLERANCE_M` of a finite goal. The output commands exactly zero speed and steering. |
+| `GoalReached` | The pose is within `GOAL_TOLERANCE_M` of the original finite goal, even if the planner used a snapped goal. The output commands exactly zero speed and steering. |
 
 Stage order determines which code wins. Freshness is checked first, so a stale or future sensor is reported before any stage runs. `Fault` takes priority over `StaleSensor` when both occur. Arrival is checked before the global guide and the planner: a reached goal reports `GoalReached` even when no route exists. [FROM: src/core.cpp]
 
@@ -77,13 +77,34 @@ Stage order determines which code wins. Freshness is checked first, so a stale o
 (`StalePose`, `StaleLidar`, ...), the planning outcome (`StartOccupied`,
 `GoalOccupied`, `StartTooClose`, `GoalTooClose`, `NoPath`), the budget
 (`PlannerBudgetExhausted`), the local collision rejection (`LocalPlanBlocked`),
-or a setup/input failure (`NotInitialized`, `ConfigInvalid`, `DtMismatch`,
-`BufferInvalid`, `PoseInvalid`, `StateInvalid`, `NumericalFault`).
+the local collision rejection (`LocalPlanBlocked`), a stage-specific setup
+failure (`TebConfigInvalid`, `TebHorizonInvalid`, `TebGridInvalid`,
+`PlannerConfigInvalid`, `PlannerWorkspaceInvalid`, `GridInvalid`,
+`RecoveryConfigInvalid`, `RrtStateInvalid`, `ConfigMutated`), or a recovery
+outcome (`RecoveryReverse`, `RecoveryBlocked`, `RecoveryExhausted`,
+`NoProgress`).
 
 On a `Valid` cycle `reason` is normally `None`. A valid cycle that keeps the
 previous guide while a bounded A*/D*-Lite search resumes reports
 `PlannerBudgetExhausted`, which is advisory only. [FROM: user approval, current
 task]
+
+`RecoveryReverse` is the one `Valid` reason that commands reverse motion. A
+nominal acceptance run treats it, or any negative `v_cmd`, as a failure.
+
+## Goal resolution and recovery
+
+The requested goal is kept for `GoalReached`; a separate planning goal may be
+snapped to the nearest clear Free cell centre within
+`GlobalPlannerConfig::goal_snap_radius_m` when the requested point fails the
+guide clearance. The snap is held for `goal_snap_hold_s` to prevent
+oscillation. If no clear candidate exists, the original goal is passed to the
+planner so `GoalOccupied` or `GoalTooClose` is reported.
+
+After TEB, the Core recovery supervisor watches for `LocalPlanBlocked` or a
+`Valid` plan with no pose progress. After `trigger_time_s`, it tries a bounded
+reverse arc in known `Free` space only; TEB never commands reverse. See
+`docs/method_algorithms.md` §5–6.
 
 ## Sensor timestamp staleness
 

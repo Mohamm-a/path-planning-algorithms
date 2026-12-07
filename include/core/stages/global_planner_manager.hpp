@@ -48,6 +48,24 @@ struct GlobalPlannerConfig {
     real rrt_goal_tolerance;     // RRT goal distance that ends the search, m.
     real rrt_goal_bias;          // Probability of sampling the goal, [0, 1].
     std::uint32_t rrt_seed;      // Non-zero deterministic PRNG seed.
+
+    // Total guide clearance used by every global planner for search, the
+    // start/goal checks and smoothing. It includes the TEB footprint radius,
+    // planning margin and one half-cell diagonal, so the guide never asks TEB
+    // to pass closer than its own planned clearance [FROM: user approval,
+    // current task]. > 0.
+    real guide_clearance_m;
+
+    // Minimum turning radius the guide must respect. Derived by the host from
+    // WHEELBASE_M / tan(MAX_STEER_RAD), not stored separately [FROM: user
+    // approval, current task]. > 0.
+    real min_turn_radius_m;
+
+    // Goal resolution. The Core snaps an unusable goal to a clear Free cell
+    // within this radius and keeps the original goal for GoalReached
+    // [FROM: user approval, current task]. >= 0 and >= 0 s respectively.
+    real goal_snap_radius_m;
+    double goal_snap_hold_s;
 };
 
 // Caller-owned output storage for waypoints (non-owning pointer plus capacity).

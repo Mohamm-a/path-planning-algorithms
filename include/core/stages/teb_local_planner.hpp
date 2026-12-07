@@ -11,8 +11,9 @@
 // The body is a 3-circle covering of the rectangular footprint
 // (PH-0024 to PH-0026): three equal circles of radius ROBOT_WIDTH_M / 2 along
 // the base_link x axis. Every circle is checked for collision, so the local
-// planner enforces the full body while the global guide uses the narrower
-// inscribed half-width [FROM: user approval, current task].
+// planner enforces the full body while the global guide uses the trackable
+// guide clearance (body radius + planning margin + half-cell diagonal)
+// [FROM: user approval, current task].
 //
 // No allocation occurs inside solve(): every per-call buffer is caller-owned
 // and supplied through TebWorkspace [FROM: user approval, Q2].
@@ -77,15 +78,26 @@ struct TebWorkspace {
 struct TebConfig {
     std::size_t horizon_steps;  // integration steps; 1 .. kMaxHorizonSteps
     double step_dt;             // s; duration of one horizon step; > 0
-    real target_speed;          // m/s; reference speed; |value| <= PH-0004
+    real target_speed;          // m/s; forward reference speed; 0 or
+                                // [PH-0028, PH-0004]
     std::size_t iterations;     // fixed number of descent iterations
     real step_size;             // m or rad per unit gradient; > 0; halved on rejection
     real fd_epsilon;            // finite-difference perturbation; > 0
     real w_guide;               // >= 0; squared distance to the global guide
+    real w_progress;            // >= 0; squared arc-length progress error
+    real w_lookahead;           // >= 0; squared terminal heading error at the
+                                // lookahead point
     real w_obstacle;            // >= 0; squared clearance violation (footprint circle radius)
     real w_speed;               // >= 0; squared speed error to target_speed
     real w_accel;               // >= 0; squared speed change between steps
     real w_steer_change;        // >= 0; squared steering change between steps
+    // Pure-pursuit and terminal-heading preview distance. It is independent of
+    // the control horizon: the horizon sets control detail, the lookahead sets
+    // anticipation [FROM: user approval, current task]. > 0.
+    real lookahead_distance_m;
+    // Lower bound on the effective horizon after the guide-length reduction.
+    // 1 .. horizon_steps.
+    std::size_t min_horizon_steps;
     // Extra clearance the optimizer aims for, on top of every footprint circle
     // radius. The obstacle cost and the field gate target
     // `circle_radius + planning_margin_m`, so a plan that converges a fraction

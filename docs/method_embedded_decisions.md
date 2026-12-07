@@ -139,8 +139,16 @@ evaluations for a horizon of `N` steps. `step_dt` is not free: it must equal
 `iterations = 20`, `horizon_steps = 6` option was tested in `wall_sim`; it did
 not complete any of the three planner runs, so it is not a passing hardware
 recommendation. The verified `wall_sim` setting is 100 iterations and 12
-horizon steps; TEB caps the effective horizon at 10 for guides shorter than the
-configured horizon.
+horizon steps. TEB now reduces the effective horizon by guide **arc length**,
+not waypoint count, with `min_horizon_steps` as the floor. The guide and
+forward-only speed box are explained in `docs/method_algorithms.md`.
+
+> **TODO: optimize TEB for ESP32 timing.** Correctness comes first in this
+> phase. The new progress, lookahead, guide-projection and curvature checks add
+> arithmetic per cost evaluation, and no ESP32 timing has been measured. Do not
+> buy speed by weakening the forward-only box, the final clearance gate or the
+> recovery supervisor. Measure on the target, then optimize the cost loop
+> [FROM: user instruction, current task].
 
 ### TEB cost path
 
@@ -200,23 +208,19 @@ table can be checked against them.
 
 ### TEB feasible initialization
 
-TEB's projected descent starts from one guess that holds the current steering
-angle. When that rollout already collides, the descent spends its whole
-iteration budget recovering and still stops short: at the former `box/rrt`
+TEB's projected descent used to start from one guess that held the current
+steering angle. When that rollout already collided, the descent spent its whole
+iteration budget recovering and still stopped short: at the former `box/rrt`
 failure all 100 iterations were accepted with the cost still falling, and the
 plan settled 1.03 mm inside the old 0.15 m circle [FROM: probe of
 `TebLocalPlanner::solve()`, recorded in `docs/hardware_integration.md`].
-`planning_margin_m` at 0.03 m absorbs that gap; it does not remove it. The
-floor-feedback overhaul resolved the nominal `box/rrt` run by changing the
-collision model to the 3-circle footprint and the guide to the inscribed
-half-width, not by tuning the margin [FROM: Phase B measurement, current task].
+`planning_margin_m` at 0.03 m absorbs that gap; it does not remove it.
 
-Proposed fix, not implemented and not measured: seed the descent with a small,
-deterministic set of constant-curvature rollouts at the current speed — the
-current steering plus one step either side, for example — and start from the
-first collision-free one. That addresses the cause rather than the symptom, and
-if it lets the descent converge it would also let `planning_margin_m` go back
-down, recovering the clearance the margin currently costs.
+The floor-feedback overhaul addressed the cause. TEB now starts from a
+deterministic pure-pursuit warm start along the guide, adds guide-progress and
+terminal-lookahead terms, and aims at the footprint radius plus margin plus one
+half-cell diagonal. The nominal `box/rrt` run passes; none of that changes the
+physical final gate [FROM: Phase B measurement, current task].
 
 | # | Open point before adoption |
 | --- | --- |

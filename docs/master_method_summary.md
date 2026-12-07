@@ -36,7 +36,7 @@ The `encoder_rpm` field is the **effective rear-wheel RPM**, not raw motor RPM. 
 
 The commands are taken from the same local-plan step that produces the next pose, so pose and commands are always consistent. When the status is not `Valid`, the next pose and both commands are NaN. A consumer therefore cannot accidentally execute a partial or failed plan.
 
-### 1.3 Five-stage pipeline
+### 1.3 Pipeline
 
 The pipeline order is fixed:
 
@@ -46,7 +46,8 @@ The pipeline order is fixed:
 | 1. Odometry | Every cycle | Converts encoder speed and gyro yaw rate into a predicted motion and forward speed. |
 | 2. Map manager | On a new sweep | Marks the SLAM overlay, rebuilds the inflation layer, composes the costmap, and rebuilds the clearance distance field when the composed grid changes. A repeated sweep reuses the previous map and field without re-marking beams. |
 | 3. Global planner | On demand | Runs the selected planner (A*, D*-Lite, or RRT) when the goal, map generation, or replan period changes. Produces a topological waypoint guide. |
-| 4. TEB local planner | Every cycle | Optimizes speed and steering over a fixed horizon under the Ackermann limits and obstacle clearance, reading the pre-computed distance field instead of building one. |
+| 4. TEB local planner | Every cycle | Optimizes forward speed and steering over a fixed horizon under the Ackermann limits and obstacle clearance, reading the pre-computed distance field instead of building one. |
+| 4a. Recovery supervisor | After TEB | Executes a bounded reverse arc through known `Free` cells when TEB blocks or makes no progress. |
 | 5. Output converter | Every cycle | Publishes the first plan step as the next pose and the two commands. |
 
 Each stage returns a status. A non-`Valid` status halts the cycle immediately: later stages do not run, the output carries that status, and the numeric fields are NaN. There is no silent fallback to a previous plan, zero command, or alternative algorithm. This fail-stop behaviour is what makes a failed map update, a missing path, or an invalid sensor sample visible to the host.
@@ -181,7 +182,7 @@ Cells that have never been observed are `Unknown`. All three planners treat them
 
 ### 3.3 Global planners: A*, D*-Lite and RRT
 
-The selected global planner runs on demand: when the goal changes, when the map generation changes, or when the replan period has elapsed. It searches the composed costmap, not the raw LiDAR frame. All three planners return the same guide format and use the shared `map::clearance()` boundary with the inscribed guide radius `ROBOT_WIDTH_M / 2`; there is no fixed clearance disk. TEB enforces the wider physical body, so a narrow guide never rejects a corridor the car can pass. [FROM: user approval, current task]
+The selected global planner runs on demand: when the goal changes, when the map generation changes, or when the replan period has elapsed. It searches the composed costmap, not the raw LiDAR frame. All three planners return the same guide format and use the shared `map::clearance()` boundary with `GlobalPlannerConfig::guide_clearance_m` (body radius + planning margin + one half-cell diagonal). TEB enforces the 3-circle physical body. The guide is curvature-aware and rounds fit corners at `min_turn_radius_m`; TEB is forward-only, and reverse comes only from the Core recovery supervisor. [FROM: user approval, current task]
 
 ```text
 function PLAN_A_STAR(start, goal, composed_map, map_generation):
@@ -240,26 +241,28 @@ RRT grows a bounded tree with linear nearest-neighbour search, a deterministic x
 
 The local planner runs every cycle. It optimizes a sequence of `N` speeds and `N` steering angles over a horizon of `N` steps. The decision vector has `2N` entries. The first speed and first steering angle become the commands for the current cycle.
 
-The cost function has five terms:
+The cost function has these terms:
 
 ```text
 J = sum over trajectory points k of:
         w_guide * (distance to the guide polyline)^2
+      + w_progress * (s_k - s_ref,k)^2
       + sum over the 3 footprint circles c of
             w_obstacle * max(0, aimed_radius - clearance(centre(k, c)))^2
   + sum over horizon steps of:
         w_speed        * (speed - target_speed)^2
       + w_accel        * (speed_k - speed_{k-1})^2
       + w_steer_change * (steering_k - steering_{k-1})^2
+  + w_lookahead * (theta_N - heading_at_lookahead)^2
 ```
 
-The guide term pulls the trajectory toward the global route. The obstacle term tests every circle of the 3-circle body against `aimed_radius = ROBOT_WIDTH_M / 2 + planning_margin_m`, using the pre-computed distance field where it can prove the point clear and the exact `clearance()` scan otherwise. Radius is 0.10 m with centres at 0.04, 0.12 and 0.20 m from the rear axle for the approved dimensions; the circles span the body length and width on the centreline, while the rectangle's corners lie outside them. The speed term tracks the reference speed, while the acceleration and steering-change terms discourage abrupt commands. All weights are runtime configuration; the core supplies no defaults.
+The guide term pulls the trajectory toward the global route, and the progress term rewards monotonic arc-length advance along it. The obstacle term tests every circle of the 3-circle body against `aimed_radius = ROBOT_WIDTH_M / 2 + planning_margin_m + half_cell_diagonal`, using the pre-computed distance field where it can prove the point clear and the exact `clearance()` scan otherwise. Radius is 0.10 m with centres at 0.04, 0.12 and 0.20 m from the rear axle for the approved dimensions; the circles span the body length and width on the centreline, while the rectangle's corners lie outside them. The speed term tracks the reference speed, the acceleration and steering-change terms discourage abrupt commands, and the lookahead term anticipates the guide heading beyond the short control horizon. All weights are runtime configuration; the core supplies no defaults.
 
 The optimizer is a projected finite-difference descent:
 
 ```text
 function TEB(pose, initial_speed, initial_steering, guide, costmap, distance_field, config):
-    x = [initial_speed repeated N, initial_steering repeated N]
+    x = pure_pursuit_warm_start(pose, guide, config)   # forward-only
     x = project_onto_limits(x)
     J = cost(x)
     step = config.step_size
@@ -278,7 +281,7 @@ function TEB(pose, initial_speed, initial_steering, guide, costmap, distance_fie
             step = step / 2
 
     poses = rollout(x)
-    if any pose is closer than robot_radius to a blocked cell:
+    if any footprint circle is closer than its physical radius to a blocked cell:
         return NoPath
 
     return Valid with first speed, first steering, and the trajectory
@@ -298,9 +301,15 @@ Projection enforces the physical limits before every cost evaluation:
 | Unknown-space speed cap | 0.1 m/s |
 | Goal tolerance | 0.20 m |
 
-Speeds are clamped to the speed box and to an acceleration window around the previous speed, then to the minimum-speed deadband and the unknown-space cap. The deadband makes the command set `{0} ∪ [0.1, 0.3] m/s`; a nonzero speed below the minimum is raised when the acceleration window allows it, otherwise set to zero. The unknown cap lowers a step that starts in or enters an `Unknown` cell, decelerating within the acceleration window. Steering angles are clamped to the steering box and to a rate window around the previous angle. Because projection happens after every candidate step, the optimizer only searches over feasible histories; the output cannot violate the limits even if the unconstrained gradient points outside them.
+Speeds are clamped to the forward-only box `[0, MAX_SPEED_MPS]` and to an acceleration window around the previous speed, then to the minimum-speed deadband and the unknown-space cap. The deadband makes the command set `{0} ∪ [0.1, 0.3] m/s`; a nonzero speed below the minimum is raised when the acceleration window allows it, otherwise set to zero. The unknown cap lowers a step that starts in or enters an `Unknown` cell, decelerating within the acceleration window. Steering angles are clamped to the steering box and to a rate window around the previous angle. Because projection happens after every candidate step, the optimizer only searches over feasible histories; the output cannot violate the limits even if the unconstrained gradient points outside them.
 
-The final rollout is checked point by point, for every footprint circle. If any circle at any point on the horizon is inside its physical radius of a blocked cell, the cycle returns `NoPath` rather than publishing a colliding command. When the pose is within `GOAL_TOLERANCE_M` of a finite goal, TEB returns `GoalReached` with exactly zero speed and steering before any guide or collision check.
+TEB never commands a negative speed. A bounded Core recovery supervisor, not TEB, executes reverse arcs and only through known `Free` cells. The final rollout is checked point by point, for every footprint circle. If any circle at any point on the horizon is inside its physical radius of a blocked cell, the cycle returns `NoPath` rather than publishing a colliding command. When the pose is within `GOAL_TOLERANCE_M` of the original finite goal, TEB returns `GoalReached` with exactly zero speed and steering before any guide or collision check.
+
+### 3.5 Goal resolution and recovery
+
+The requested goal is always the `GoalReached` target. The global planner may receive a snapped planning goal: when the requested point lacks guide clearance, Core searches clear cell centres within `GlobalPlannerConfig::goal_snap_radius_m` (0.15 m) and holds the snap for `goal_snap_hold_s`. If no candidate exists, the original goal is passed through so the planner returns `GoalOccupied` or `GoalTooClose`.
+
+After TEB, the Core recovery supervisor watches for `LocalPlanBlocked` or zero progress. After `RecoveryConfig::trigger_time_s`, it evaluates five reverse steering candidates, accepts only arcs whose 3-circle poses stay in known `Free` cells at `min_reverse_clearance_m`, and executes the longest safe arc at `reverse_speed_mps`. It then settles with zero commands; exhausted attempts return `NoPath`. TEB's speed box stays forward-only, and nominal acceptance rejects any reverse command.
 
 ## 4. Embedded system constraints
 
@@ -333,7 +342,7 @@ This design avoids heap fragmentation, unpredictable allocator latency, and out-
 
 Every physical dimension, limit, calibration, and timing constant is a compile-time `#define` in `placeholders.hpp`. This keeps the physical configuration out of runtime state and guarantees that every translation unit in a build sees the same value.
 
-The 23 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
+Twenty-three values are approved and recorded as `RESOLVED`; `MAX_REVERSE_SPEED_MPS` (PH-0030) is an open provisional value with a TODO measurement:
 
 | Quantity | Placeholder | Value |
 |---|---|---|
@@ -360,6 +369,7 @@ The 23 values are approved and recorded as `RESOLVED` in `UNKNOWNS.md`:
 | Maximum steering rate | `MAX_STEER_RATE_RADPS` | pi/3 rad/s |
 | Path smoothing margin | `PATH_SMOOTH_MARGIN_M` | 0.0 m |
 | Maximum smoothed segment | `PATH_SMOOTH_MAX_SEGMENT_M` | 0.5 m |
+| Maximum reverse speed | `MAX_REVERSE_SPEED_MPS` | 0.10 m/s (provisional, OPEN) |
 
 The `initialize()` guard validates the configuration before the first cycle. It rejects zero or negative values where a positive quantity is required, negative values where zero is valid, and non-finite mount poses. A failure returns `Fault`; `step()` refuses to run until initialization succeeds. The guard cannot judge whether a value is physically correct, so overrides still require a reviewed change and a rebuild.
 
@@ -382,23 +392,25 @@ The wall harness is a baseline, not a certification test. It sits close enough
 to a boolean decision boundary that contraction of floating-point multiply-adds
 can change the outcome: at the former 0.30 m radius D*-Lite reached the goal in
 492 cycles with contraction on and exhausted the 800-cycle cap with it off. In
-the current configuration (3-circle footprint, pinned contraction) A* reaches
-the goal in 513 cycles, RRT in 399, and D*-Lite exhausts the 800-cycle cap at
-(7.683037281, 6.665812016). The three outcomes moved with the footprint and the
-inscribed guide radius; they are recorded, not tuned.
+the current configuration (3-circle footprint, pinned contraction) all three
+planners reach the goal: A* in 381 cycles, D*-Lite in 376 and RRT in 386. The
+counts moved with the footprint and the trackable guide clearance; they are
+recorded, not tuned.
 
-The certification scenario is `sim/acceptance_sim`: two scenarios constructed so
+The certification scenario is `sim/acceptance_sim`: scenarios constructed so
 that no boolean decision lies within 0.1 m of its threshold.
 
 | Scenario | Planner | Cycles | Min clearance, m | `TRACE` hash |
 |---|---|---|---|---|
-| `corridor` | A* / D*-Lite / RRT | 164 / 166 / 163 | 0.794 / 0.812 / 0.884 | `6E8F5D95` / `8490641D` / `E5753D37` |
-| `box` | A* / D*-Lite / RRT | 347 / 370 / 469 | 0.104 / 0.151 / 0.241 | `332CD657` / `17D7588D` / `BFA9C2CF` |
+| `corridor` | A* / D*-Lite / RRT | 162 / 162 / 162 | 0.873 / 0.873 / 0.900 | `C2C2AC4D` all |
+| `box` | A* / D*-Lite / RRT | 296 / 295 / 332 | 0.106 / 0.116 / 0.181 | `E8C3BBE5` / `D4F797A7` / `925793B5` |
+| `box_path` | A* / D*-Lite / RRT | 153 / 151 / 170 | 0.121 / 0.121 / 0.170 | `B2302DBF` / `3764D1E7` / `9B35C8ED` |
+| `goal_near` | A* / D*-Lite / RRT | 79 / 79 / 83 | 0.201 / 0.200 / 0.215 | `68A45907` / `68A45907` / `E206A277` |
 
-All six nominal runs pass. `box/rrt`, which previously stalled at the 0.15 m
-radius, now reaches the goal. Each run ends with a status-trace hash over the
-per-cycle status; the current baseline was measured at `-O2` with contraction
-off. The former 0.30 m baseline also passed the acceptance scenarios 3/3 in both
+All twelve nominal runs pass, and none commands reverse. Each run ends with a
+status-trace hash over the per-cycle status; the current baseline was measured
+at `-O2` with contraction off. `box_path` and `goal_near` cover the two floor
+failures. The former 0.30 m baseline also passed the older scenarios 3/3 in both
 contraction modes; the current footprint was not re-run in both modes.
 
 The build pins `-ffp-contract=off` on the core interface target, so the host
@@ -410,11 +422,12 @@ pass the same flag on its side.
 
 `acceptance_sim` also has a `sweep` mode that repeats each scenario at the
 nominal start pose and four ±1 mm corners. With the current footprint:
-`corridor` passes 5/5 for all three planners; `box/astar` passes 5/5;
-`box/dstar` passes 3/5 and `box/rrt` 3/5. Every miss is a `NoPath` status at a
-perturbed start (plus one `max_cycles` for `box/dstar`), never a clearance
-violation. The nominal pose is one of the five runs, so the full matrix above
-is the certified result and the sweep records start-pose sensitivity.
+59 of 60 sweep runs pass. `corridor`, `box` and `box_path` pass 5/5 for all
+three planners; `goal_near` passes 5/5 for A* and RRT and 4/5 for D*-Lite. The
+single miss is `NoPath`/`LocalPlanBlocked` at the `+0.001, +0.001` start, never
+a clearance violation. The nominal pose is one of the five runs, so the full
+matrix above is the certified result and the sweep records start-pose
+sensitivity.
 [FROM: Phase B measurement, current task]
 
 Runs are built with `-O2 -Wall -Wextra -Wpedantic -Wdouble-promotion -Werror`;

@@ -122,11 +122,12 @@ clear. It returns the signed distance from a map-frame point to the nearest
 `Occupied` cell or to the grid edge, minus half a cell diagonal. `Unknown` cells
 are traversable and contribute nothing. A segment is clear when every cell
 visited by a Bresenham walk has `clearance >=` the radius passed by the caller.
-The two consumers use different radii: the global guide uses the inscribed
-half-width `ROBOT_WIDTH_M / 2` (0.10 m), and TEB uses the 3-circle body radius
-(also 0.10 m, but at three centres along the body). The old fixed seven-cell
-search disk and the single 0.15 m circle are gone. [FROM: user approval, current
-task]
+The two consumers use different radii: the global guide uses
+`GlobalPlannerConfig::guide_clearance_m`, which is the TEB footprint radius plus
+its planning margin and one half-cell diagonal (0.165 m for the approved
+values), and TEB uses the 3-circle body at three centres. The old fixed
+seven-cell search disk, the single 0.15 m circle and the inscribed 0.10 m guide
+are gone. [FROM: user approval, current task]
 
 The global planners cache cell-centre clearance once per plan. `PlannerWorkspace`
 carries two caller-owned arrays: `clearance_robot` for the guide radius and
@@ -141,10 +142,15 @@ no clearance cache of its own.
 ```text
 function line_is_clear(from_cell, to_cell, radius, cache):
     for each cell (x, y) on the Bresenham line from_cell -> to_cell:
-        if cache(x, y, radius) < radius:
+        if (x, y) is not from_cell and cache(x, y, radius) < radius:
             return false
     return true
 ```
+
+The first cell is the point already validated by the caller. Its centre can be
+up to half a cell diagonal closer to an obstacle than the exact start point, so
+re-checking it would reject every edge out of a physically clear start. Every
+later cell is checked normally.
 
 ### 3b. A*: grid search
 
@@ -171,7 +177,7 @@ function plan_astar(start, goal, composed_grid, map_generation):
         mark cur closed
         for each of 8 neighbours n of cur:
             skip if n is closed
-            skip if line_is_clear(cur, n, guide_radius, clearance_robot) is false
+            skip if line_is_clear(cur, n, guide_clearance_m, clearance_robot) is false
             tentative = g[cur] + (1 if orthogonal, sqrt(2) if diagonal)
             if tentative < g[n]:
                 parent[n] = cur; g[n] = tentative; push or decrease-key n
@@ -179,7 +185,8 @@ function plan_astar(start, goal, composed_grid, map_generation):
 ```
 
 - The heuristic is octile distance: the larger axis difference plus `(sqrt(2) − 1)` times the smaller one. It is consistent for these move costs, so the first time the goal is popped gives a shortest path.
-- Every edge is checked with the shared `line_is_clear` boundary above. A* uses the inscribed guide radius `ROBOT_WIDTH_M / 2` (`PH-0024`), with no separate cell-disk approximation; TEB checks the 3-circle body approximation.
+- Every edge is checked with the shared `line_is_clear` boundary above. A* uses `GlobalPlannerConfig::guide_clearance_m`, with no separate cell-disk approximation; TEB checks the 3-circle body approximation.
+- The exact start and goal points use `ROBOT_WIDTH_M / 2 + half_cell_diagonal`, not the full guide clearance. A start slightly closer than the guide radius is still plannable; TEB drives away from it.
 - The expansion budget is `GlobalPlannerConfig::max_expansions`, which replaces the wall-clock timeout (`PH-0006`, dropped). A budget-exhausted search is resumable: its open list and cost field stay in `PlannerWorkspace::astar`, keyed on the start cell, goal cell and map generation. The facade keeps the previous guide while the request is unchanged and retries the search next cycle. [FROM: user approval, current task]
 
 ### 3c. Line-of-sight smoothing (A*, D*-Lite and RRT)
@@ -187,14 +194,15 @@ function plan_astar(start, goal, composed_grid, map_generation):
 The grid path is a chain of cells. Smoothing shortens it with greedy string pulling.
 
 ```text
-function smooth_chain(chain):
+function smooth_chain(chain, min_turn_radius):
     kept = [chain[0]]
     cur = 0
     while cur is not the last cell:
         next = cur + 1                       # always a valid grid step
         for j from the last cell down to cur + 2:
             if segment(chain[cur], chain[j]) is no longer than PATH_SMOOTH_MAX_SEGMENT_M
-               and line_is_clear(chain[cur], chain[j], clearance radius, cache):
+               and line_is_clear(chain[cur], chain[j], clearance radius, cache)
+               and turn(chain[cur-1], chain[cur], chain[j]) fits min_turn_radius:
                 next = j
                 break                        # farthest clear jump wins
         append chain[next] to kept
@@ -202,9 +210,10 @@ function smooth_chain(chain):
     return kept
 ```
 
-- `line_is_clear` walks the segment cell by cell (Bresenham) and requires `clearance >= ROBOT_WIDTH_M / 2 + PATH_SMOOTH_MARGIN_M` at every visited cell. D*-Lite and RRT call this same smoother, so their guides have the same clearance boundary.
+- `line_is_clear` walks the segment cell by cell (Bresenham) and requires `clearance >= guide_clearance_m + PATH_SMOOTH_MARGIN_M` at every visited cell after the anchor. D*-Lite and RRT call this same smoother, so their guides have the same clearance boundary.
+- The `min_turn_radius_m` check rejects a shortcut whose corner angle needs a tighter arc than the car can steer. After smoothing, every interior corner that fits is replaced by a circular arc of exactly `min_turn_radius_m`; a corner that does not fit is left as a polyline corner and TEB's final footprint check owns it.
 - `PATH_SMOOTH_MAX_SEGMENT_M` (`PH-0022`, 0.5 m) caps the length of one jump. It must be at least one cell diagonal, or the smoother cannot take a single grid step.
-- `PATH_SMOOTH_MARGIN_M` (`PH-0021`, 0.0 m) is the extra guide clearance. `0` is valid (inscribed radius only). A 0.05 m value was evaluated and reverted; see `docs/hardware_integration.md`, "Measured TEB cost". The margin is not the lever for TEB tracking error: it widens the guide, and the failure it was meant to fix missed the old radius by 1.03 mm, which the smoother cannot reach.
+- `PATH_SMOOTH_MARGIN_M` (`PH-0021`, 0.0 m) is the extra guide clearance. `0` is valid (guide clearance only). A 0.05 m value was evaluated and reverted; see `docs/hardware_integration.md`, "Measured TEB cost". The margin is not the lever for TEB tracking error: it widens the guide, and the failure it was meant to fix missed the old radius by 1.03 mm, which the smoother cannot reach.
 
 The result is a guide polyline. It is a topological guide, not a trajectory. [FROM: AGENTS.md §2]
 
@@ -231,6 +240,7 @@ function plan_dstar(start, goal, grid):
         previous_map = grid
     compute_shortest_path up to max_expansions
     follow finite-g successors from start to goal:
+        skip cells already visited in this extraction
         minimise step + g, then smaller octile distance to the goal
         break any remaining tie with the lower cell index
     smooth the cell chain with the shared clearance
@@ -248,6 +258,10 @@ function plan_dstar(start, goal, grid):
 - A blocked start or goal, insufficient start/goal clearance, or an
   unreachable start returns `NoPath`. Extraction can also return `NoPath` if no
   finite successor has a clear edge.
+- If the persistent D*-Lite field reports `NoPath`, the planner reinitializes
+  once and runs a fresh deterministic search. This is a retry of the same
+  algorithm, not a switch to another planner; a genuinely unreachable goal
+  still returns `NoPath`.
 - The extraction tie-break deliberately includes goal progress; the lower
   index remains the final deterministic tie-break after equal cost and equal
   goal distance.
@@ -321,9 +335,10 @@ The optimizer is **projected finite-difference descent**. It is not an analytic 
 
 ### 4a. Decision variables
 
-- `N = horizon_steps`, `dt = step_dt`.
+- `N = horizon_steps`, `dt = step_dt`. The effective `N` may be reduced by guide
+  arc length, never by waypoint count, and never below `min_horizon_steps`.
 - `x` holds `N` speeds followed by `N` steering angles, total `2N`.
-- Initial guess: current `forward_speed` and `steering_angle`, held constant over the horizon, then projected.
+- Initial guess: a deterministic pure-pursuit warm start along the guide. At each step it aims at `lookahead_distance_m` ahead, converts the bearing error to a curvature and steering angle, limits the steering by `MAX_STEER_RATE_RADPS`, limits the speed by `MAX_ACCEL_MPS2`, projects, and rolls the bicycle model forward. The descent therefore starts on the correct side of a bend instead of discovering it from a straight line [FROM: user approval, current task].
 
 ### 4b. Rollout (bicycle model)
 
@@ -345,18 +360,22 @@ The steering model is in `method_kinematics.md`.
 ```text
 J(x) = sum over trajectory points k = 1..N of:
            w_guide * (distance from point to global guide polyline)²
+         + w_progress * (s_k - s_ref,k)²
          + sum over the 3 footprint circles c of
                w_obstacle * max(0, aimed_radius - clearance(centre(k, c)))²
      + sum over k = 0..N-1 of:
            w_speed        * (v_k - target_speed)²
          + w_accel        * (v_k - v_{k-1})²
          + w_steer_change * (delta_k - delta_{k-1})²
+     + w_lookahead * wrap(theta_N - heading_at_lookahead)²
 ```
 
-- `aimed_radius = ROBOT_WIDTH_M / 2 + planning_margin_m`. The three circle centres are at `-ROBOT_REAR_EXTENT_M + r`, the midpoint and `ROBOT_FRONT_EXTENT_M - r` along `base_link` +x, with `r = ROBOT_WIDTH_M / 2` (0.04, 0.12 and 0.20 m for the approved dimensions).
+- `aimed_radius = ROBOT_WIDTH_M / 2 + planning_margin_m + half_cell_diagonal`. The three circle centres are at `-ROBOT_REAR_EXTENT_M + r`, the midpoint and `ROBOT_FRONT_EXTENT_M - r` along `base_link` +x, with `r = ROBOT_WIDTH_M / 2` (0.04, 0.12 and 0.20 m for the approved dimensions).
+- `s_k` is the monotonic arc length of the trajectory point projected on the guide, starting from the start-pose projection. `s_ref,k` advances at the reference speed. Projection starts from the previous segment, so a folded guide cannot make progress jump backwards.
+- `heading_at_lookahead` is the guide tangent at `start_s + lookahead_distance_m`. It gives the terminal heading term a preview independent of the short control horizon.
 - The obstacle term tests the field first, for each circle. With `half_diag` the cell half-diagonal, if `field(cell) >= aimed_radius + half_diag` the circle centre is provably at least `aimed_radius` from every `Occupied` cell and the grid border, so the violation is exactly zero and no cell is scanned.
 - Otherwise `map::clearance(point, aimed_radius)` is evaluated exactly. It is the distance to the nearest `Occupied` cell or to the grid edge, minus a cell half-diagonal; outside the grid it is negative. `Unknown` contributes nothing.
-- `planning_margin_m` only biases the target the descent aims at. It never widens the radius passed to `map::clearance()` and never moves the final check.
+- `planning_margin_m` only biases the target the descent aims at. It never widens the radius passed to `map::clearance()` and never moves the final check. The half-cell diagonal covers the map's cell-centre sampling error, so the target matches the guide clearance.
 - `v_{-1}` is the initial speed and `delta_{-1}` is the initial steering.
 - Weights are runtime config (`TebConfig`), with no defaults.
 
@@ -366,15 +385,15 @@ Every candidate is projected before its cost is evaluated, so the output is alwa
 
 ```text
 function project(x):
+    v_prev = max(0, initial speed)          # TEB is forward-only
     for k in 0 .. N-1:
-        lo = max(-MAX_SPEED_MPS, v_{k-1} - MAX_ACCEL_MPS2 * dt)
-        hi = min( MAX_SPEED_MPS, v_{k-1} + MAX_ACCEL_MPS2 * dt)
+        lo = max(0, v_{k-1} - MAX_ACCEL_MPS2 * dt)
+        hi = min(MAX_SPEED_MPS, v_{k-1} + MAX_ACCEL_MPS2 * dt)
         v_k = clamp(v_k, lo, hi)
         if the step starts in or ends in an Unknown cell:
-            v_k = clamp toward the sign of v_k within [max(UNKNOWN_SPEED_MPS, lo),
-                   min(-UNKNOWN_SPEED_MPS, hi)]     # decelerate as fast as allowed
-        if 0 < |v_k| < MIN_SPEED_MPS:
-            v_k = sign(v_k) * MIN_SPEED_MPS when that is inside [lo, hi], else 0
+            v_k = max(UNKNOWN_SPEED_MPS, lo)       # decelerate as fast as allowed
+        if 0 < v_k < MIN_SPEED_MPS:
+            v_k = MIN_SPEED_MPS when that is inside [lo, hi], else 0
     for k in 0 .. N-1:
         lo = max(-MAX_STEER_RAD, delta_{k-1} - MAX_STEER_RATE_RADPS * dt)
         hi = min( MAX_STEER_RAD, delta_{k-1} + MAX_STEER_RATE_RADPS * dt)
@@ -387,6 +406,10 @@ enters `Unknown`. The unknown cap never overrides the acceleration window: if
 the window cannot reach the cap in one step, the projection commands the
 fastest allowed deceleration and the following steps finish it.
 [FROM: user approval, current task]
+
+TEB never commands a negative speed. Reverse is exclusively the Core recovery
+supervisor's job; a measured negative speed left over from a just-finished
+recovery is treated as zero for the first forward projection.
 
 The initial speed and steering must already lie inside their limits. If not, `solve()` returns `Fault` with `StateInvalid`.
 
@@ -424,6 +447,43 @@ function final_check(x):
     return Valid with first speed x[0] and first steering x[N]
 ```
 
-This final check always runs the exact `map::clearance()` scan at the physical circle radius; the field is never used to decide `NoPath`. Because the optimizer aims `circle_radius + planning_margin_m`, a descent that stops a fraction of a millimetre short of its target still leaves the accepted plan outside the physical circle. Before this check, a pose within `GOAL_TOLERANCE_M` of a finite goal returns `GoalReached` with zero commands [FROM: user approval, current task].
+This final check always runs the exact `map::clearance()` scan at the physical circle radius; the field is never used to decide `NoPath`. Because the optimizer aims `circle_radius + planning_margin_m + half_cell_diagonal`, a descent that stops a fraction of a millimetre short of its target still leaves the accepted plan outside the physical circle. Before this check, a pose within `GOAL_TOLERANCE_M` of the original finite goal returns `GoalReached` with zero commands [FROM: user approval, current task].
 
 The first speed and first steering are the commands for the current cycle. The output converter turns them into the next pose.
+
+## 5. Core recovery supervisor
+
+Source: `src/core.cpp`. TEB is forward-only, so a locally blocked cycle is
+handled one stage above it, not inside the optimizer.
+
+| State | Meaning |
+|---|---|
+| `Idle` | Normal tracking |
+| `Confirm` | A blocked cycle or zero-progress cycle is timing out |
+| `Reverse` | A bounded reverse arc is being executed |
+| `Settle` | Zero-command cycles after the arc |
+| `Exhausted` | Attempts used; every cycle reports `NoPath` until the map changes |
+
+The trigger is `LocalPlanBlocked`, or a `Valid` plan with no pose progress for
+`trigger_time_s`. Before reversing, the supervisor simulates five steering
+candidates (full left, full right, half left, half right, straight) backwards
+for `reverse_distance_m`. A candidate is accepted only when every one of its
+3-circle poses stays inside known `Free` cells and keeps
+`min_reverse_clearance_m`. The longest safe candidate wins; ties prefer more
+clearance. `Reverse` emits `Valid`, `v_cmd = -reverse_speed_mps`,
+`Reason::RecoveryReverse`. It never reverses into `Unknown`.
+
+Nominal acceptance runs must have no recovery event. A reverse command in a
+nominal run is a failure; the harness checks both `v_cmd < 0` and
+`Reason::RecoveryReverse`.
+
+## 6. Goal resolution
+
+The original requested goal is kept for `GoalReached`. The global planner gets
+a resolved goal: if the requested point is not in an `Occupied` cell and has
+the guide clearance, it is used unchanged. Otherwise Core searches cell centres
+within `goal_snap_radius_m` (0.15 m) for the nearest usable one. A snap is held
+for at least `goal_snap_hold_s`; if the exact goal becomes usable, the hold
+prevents the planning goal from oscillating. If no candidate exists, the
+original goal is passed through so the planner reports `GoalOccupied` or
+`GoalTooClose` instead of hiding the failure.

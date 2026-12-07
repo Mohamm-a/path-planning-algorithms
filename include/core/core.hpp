@@ -118,6 +118,24 @@ enum class Reason : std::uint8_t {
     NoPath,                // search proved no route exists
     PlannerBudgetExhausted,  // expansion/node budget spent; state is resumable
     LocalPlanBlocked,      // no collision-free TEB trajectory
+    PlannerKindInvalid,    // global planner enum outside the supported set
+    PoseOutsideMap,        // pose is outside the composed grid
+    GoalOutsideMap,        // goal is outside the composed grid
+    GoalInvalid,           // a non-NaN goal has a non-finite coordinate
+    GridInvalid,           // map geometry or cell storage is unusable
+    PlannerConfigInvalid,  // global planner configuration is unusable
+    PlannerWorkspaceInvalid,  // global planner workspace is unusable
+    NoGoalGuideInvalid,    // no-goal guide could not be built
+    TebConfigInvalid,      // TEB configuration or placeholders are unusable
+    TebHorizonInvalid,     // TEB horizon overflows its bounded dimension
+    TebGridInvalid,        // TEB costmap geometry is unusable
+    RrtStateInvalid,       // RRT sampling/extraction point is outside the map
+    ConfigMutated,         // the copied configuration changed after construction
+    RecoveryConfigInvalid, // recovery configuration is unusable
+    RecoveryReverse,       // Valid cycle executing the reverse recovery arc
+    RecoveryBlocked,       // no safe reverse arc exists
+    RecoveryExhausted,     // recovery attempts are exhausted
+    NoProgress,            // Valid zero-speed plan without pose progress
 };
 
 // One immutable control-cycle snapshot [FROM: AGENTS.md section 2].
@@ -163,6 +181,20 @@ struct Output {
     // is the current pose [FROM: user approval, current task].
 };
 
+// Runtime tuning for the Core recovery supervisor. No defaults: the caller
+// must supply every field. Reverse motion is never requested from TEB; it is
+// only produced by this bounded recovery arc [FROM: user approval, current
+// task].
+struct RecoveryConfig {
+    real reverse_speed_mps;        // m/s; > 0 and <= MAX_REVERSE_SPEED_MPS
+    real reverse_distance_m;       // m; maximum arc length per attempt
+    double trigger_time_s;         // s; no-progress time before recovery
+    real progress_epsilon_m;       // m; pose change that counts as progress
+    std::size_t max_attempts;      // >= 1
+    real min_reverse_clearance_m;  // m; >= the footprint circle radius
+    std::size_t settle_cycles;     // >= 1; zero-command cycles after reversing
+};
+
 // Configuration guard [PH-0001 to PH-0029, see placeholders.hpp]. The compiled
 // values are approved; this still rejects an override outside the physical
 // domain. Returns Status::Valid only when every configured value is usable:
@@ -203,6 +235,9 @@ inline Status initialize() {
         std::isfinite(UNKNOWN_SPEED_MPS) && UNKNOWN_SPEED_MPS > 0.0F &&
         MIN_SPEED_MPS <= UNKNOWN_SPEED_MPS &&
         UNKNOWN_SPEED_MPS <= MAX_SPEED_MPS &&
+        std::isfinite(MAX_REVERSE_SPEED_MPS) &&
+        MAX_REVERSE_SPEED_MPS > 0.0F &&
+        MAX_REVERSE_SPEED_MPS <= MAX_SPEED_MPS &&
         std::isfinite(MAX_ACCEL_MPS2) && MAX_ACCEL_MPS2 > 0.0 &&
         std::isfinite(MAX_STEER_RATE_RADPS) && MAX_STEER_RATE_RADPS > 0.0 &&
         std::isfinite(PATH_SMOOTH_MARGIN_M) && PATH_SMOOTH_MARGIN_M >= 0.0 &&
@@ -239,6 +274,7 @@ public:
     // call initialize() before step().
     Core(const teb::TebConfig& teb_config,
          const global_planner::GlobalPlannerConfig& planner_config,
+         const RecoveryConfig& recovery_config,
          map::GridMap fixed_borders,
          map::MutableGridMap slam_overlay,
          map::MutableGridMap inflation,

@@ -97,8 +97,8 @@
 
 <div class="instructions">
   <p><strong>Instructions</strong></p>
-  <p>These values are approved and compiled into <code>placeholders.hpp</code>; all 23 configured rows are RESOLVED in <code>UNKNOWNS.md</code>.</p>
-  <p>All 23 configured values are shown in the units used by the core.</p>
+  <p>These values are compiled into <code>placeholders.hpp</code>; 23 rows are RESOLVED in <code>UNKNOWNS.md</code> and PH-0030 is OPEN pending a CAD/motor measurement.</p>
+  <p>All 24 configured values are shown in the units used by the core.</p>
 </div>
 
 <table>
@@ -213,7 +213,7 @@
     <tr>
       <td class="id">PH-0024</td>
       <td class="var">ROBOT_WIDTH_M</td>
-      <td>Overall body width; half of it is the inscribed guide radius</td>
+      <td>Overall body width; half of it is the TEB circle radius</td>
       <td>meters (m)</td>
       <td class="value">0.20</td>
     </tr>
@@ -253,6 +253,13 @@
       <td class="value">0.1</td>
     </tr>
     <tr>
+      <td class="id">PH-0030</td>
+      <td class="var">MAX_REVERSE_SPEED_MPS</td>
+      <td>Maximum reverse speed used only by the bounded Core recovery supervisor; <em>[TODO: measure from CAD/motor]</em></td>
+      <td>meters per second (m/s)</td>
+      <td class="value">0.10 (provisional)</td>
+    </tr>
+    <tr>
       <td class="id">PH-0019</td>
       <td class="var">MAX_ACCEL_MPS2</td>
       <td>Maximum linear acceleration of the robot</td>
@@ -269,7 +276,7 @@
     <tr>
       <td class="id">PH-0021</td>
       <td class="var">PATH_SMOOTH_MARGIN_M</td>
-      <td>Clearance added to the inscribed guide radius for path smoothing (0 = inscribed radius only)</td>
+      <td>Clearance added to the guide clearance for path smoothing (0 = guide clearance only)</td>
       <td>meters (m)</td>
       <td class="value">0.0</td>
     </tr>

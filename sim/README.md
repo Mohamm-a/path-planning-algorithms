@@ -7,7 +7,7 @@ and none is built by default:
 | --- | --- |
 | `wall_sim` | End-to-end wall scenario; the historical baseline |
 | `core_regression` | Safety regression (C1, C3, L1, L2, Q3) |
-| `acceptance_sim` | Deterministic corridor and single-block acceptance test |
+| `acceptance_sim` | Deterministic corridor, box, box-in-path and goal-near-obstacle acceptance test |
 
 ## Scenario
 
@@ -43,6 +43,7 @@ cmake -S . -B build -DROBOT_CORE_BUILD_SIM=ON \
         -DROBOT_REAR_EXTENT_M=<value> -DGOAL_TOLERANCE_M=<value> \
         -DMIN_SPEED_MPS=<value> -DUNKNOWN_SPEED_MPS=<value> \
         -DMAX_ACCEL_MPS2=<value> \
+        -DMAX_REVERSE_SPEED_MPS=<value> \
         -DMAX_STEER_RATE_RADPS=<value> -DPATH_SMOOTH_MARGIN_M=<value> \
         -DPATH_SMOOTH_MAX_SEGMENT_M=<value>"
 cmake --build build --target wall_sim
@@ -112,9 +113,9 @@ weakened to obtain them.
 
 | Planner | Result | Outcome |
 | --- | --- | --- |
-| `astar` | `RESULT SUCCESS cycles=513 final 7.934571743 7.825733662 1.087340593` | Reaches the 0.2 m goal tolerance |
-| `dstar` | `RESULT FAIL max cycles (800) reached without goal, final 7.683037281 6.665812016 -0.346580267` | Nominal baseline miss, recorded not tuned |
-| `rrt` | `RESULT SUCCESS cycles=399 final 7.932327747 7.821430683 1.150513411` | Reaches the 0.2 m goal tolerance |
+| `astar` | `RESULT SUCCESS cycles=381 final 8.043227196 7.808955193 1.320803404` | Reaches the 0.2 m goal tolerance |
+| `dstar` | `RESULT SUCCESS cycles=376 final 7.873546124 7.875626564 0.992686510` | Reaches the 0.2 m goal tolerance |
+| `rrt` | `RESULT SUCCESS cycles=386 final 7.925855160 7.837039471 1.143201590` | Reaches the 0.2 m goal tolerance |
 
 With the former 0.30 m single circle the wall outcome moved with the contraction
 mode: D*-Lite reached the goal at 492 cycles with contraction on and exhausted
@@ -124,29 +125,17 @@ sensitivity, not an optimisation artifact: contraction changes the last bits of
 the cost sums and the ties between equal-cost grid neighbours, and near the
 wall-end corner that is enough to change whether the guide is trackable. That
 history is why the wall is a baseline, not a certification test. The current
-3-circle footprint moved the three outcomes again: A* and RRT now reach the
-goal, D*-Lite does not. All three are recorded above, not tuned.
-
-**Known limitation — wall D*-Lite.** The 800-cycle `max_cycles` result is
-accepted as the new baseline. It is not a clearance violation and not an
-acceptance failure; the wall scenario is kept only as a regression baseline.
-The nominal acceptance matrix below passes 6/6 [FROM: user decision, current
-task].
+3-circle footprint and guide tracking reach the goal with all three planners;
+the counts are recorded above, not tuned. The wall is not an acceptance test.
 
 `acceptance_sim` is the scenario that certifies a build. Its scenarios keep every
 boolean decision 0.1 m away from its threshold. The current pinned build passes
-all six nominal runs.
+all twelve nominal runs.
 
-The D*-Lite run uses the goal-progress extraction tie, the D*-Lite-only
-two-cell smoothing allowance, and the soft clearance preference documented in
-`docs/method_algorithms.md`; the physical guide boundary is now the inscribed
-half-width `ROBOT_WIDTH_M / 2 = 0.10 m`, while TEB enforces the 3-circle body,
-and the final soft target is still 0.45 m. The 12-step TEB preview is long
-enough to see past the wall-end corner that caused `NoPath` at 10 steps. TEB
-caps the effective horizon at 10 when the incoming guide has fewer waypoints
-than the configured horizon; this keeps short RRT guides from being optimized
-against nonexistent points. The `rrt` run also uses the straight-line shortcut,
-reserved exact-goal slot, and backward line-of-sight pull.
+The guide boundary is `GlobalPlannerConfig::guide_clearance_m = 0.165 m` (body
+radius + planning margin + one half-cell diagonal), so it matches what TEB can
+track. TEB reduces its effective horizon by guide arc length, never below
+`min_horizon_steps`, rather than by waypoint count.
 
 `clearance` is the minimum over the three footprint circles of (distance to the
 wall minus the circle radius), so a positive value means the whole body is
@@ -160,13 +149,15 @@ kept as a baseline but is **not** an acceptance test: it flips on sub-ULP
 differences between builds, so it cannot certify an ESP32 build.
 
 ```text
-acceptance_sim [corridor|box] [astar|dstar|rrt] [sweep | dx dy]
+acceptance_sim [corridor|box|box_path|goal_near] [astar|dstar|rrt] [sweep | dx dy]
 ```
 
 | Scenario | Geometry | Why it is robust |
 | --- | --- | --- |
 | `corridor` | 2 m wide, 5 m long straight corridor | No corner. 1.0 m to each wall on the centreline |
 | `box` | 8 m × 8 m room, one 1.2 m block on the diagonal | One detour decision, 3.4 m between block and wall |
+| `box_path` | 6 m × 4 m room, one 0.8 m block directly on the start-goal line | Box-in-path detour, 1.6 m side gaps |
+| `goal_near` | 5 m × 5 m room, goal 0.20 m from an inflated block side | Goal snapping and original-goal arrival |
 
 The obstacles sit in the fixed-borders layer, so every planner knows the map
 from cycle 0 and the run tests planning and tracking, not exploration. Pass
@@ -178,19 +169,25 @@ Results at `-O2` (current footprint):
 
 | Scenario | Planner | Cycles | Min clearance, m | `TRACE` hash |
 | --- | --- | --- | --- | --- |
-| `corridor` | `astar` | 164 | 0.794 | `6E8F5D95` |
-| `corridor` | `dstar` | 166 | 0.812 | `8490641D` |
-| `corridor` | `rrt` | 163 | 0.884 | `E5753D37` |
-| `box` | `astar` | 347 | 0.104 | `332CD657` |
-| `box` | `dstar` | 370 | 0.151 | `17D7588D` |
-| `box` | `rrt` | 469 | 0.241 | `BFA9C2CF` |
+| `corridor` | `astar` | 162 | 0.873 | `C2C2AC4D` |
+| `corridor` | `dstar` | 162 | 0.873 | `C2C2AC4D` |
+| `corridor` | `rrt` | 162 | 0.900 | `C2C2AC4D` |
+| `box` | `astar` | 296 | 0.106 | `E8C3BBE5` |
+| `box` | `dstar` | 295 | 0.116 | `D4F797A7` |
+| `box` | `rrt` | 332 | 0.181 | `925793B5` |
+| `box_path` | `astar` | 153 | 0.121 | `B2302DBF` |
+| `box_path` | `dstar` | 151 | 0.121 | `3764D1E7` |
+| `box_path` | `rrt` | 170 | 0.170 | `9B35C8ED` |
+| `goal_near` | `astar` | 79 | 0.201 | `68A45907` |
+| `goal_near` | `dstar` | 79 | 0.200 | `68A45907` |
+| `goal_near` | `rrt` | 83 | 0.215 | `E206A277` |
 
-All six nominal runs pass. `box/rrt` no longer stalls: the 3-circle body and the
-inscribed guide radius replace the single 0.15 m circle that produced the
-earlier `max_cycles` failure. Each run ends with a `TRACE ... hash=` line over
-the per-cycle status. Compare that hash across builds; identical means the same
-status on every cycle. The per-cycle table is printed too, so a divergence can
-be located by diffing two runs.
+All twelve nominal runs pass with no recovery event (no negative command and no
+`Reason::RecoveryReverse`). The new `box_path` and `goal_near` scenarios cover
+the two floor failures; both pass with all three planners. Each run ends with a
+`TRACE ... hash=` line over the per-cycle status. Compare that hash across
+builds; identical means the same status on every cycle. The per-cycle table is
+printed too, so a divergence can be located by diffing two runs.
 
 **Cross-build rule:** builds must match in `-ffp-contract`, not just in `-O`
 level. `-O0` and `-O2` agree exactly when the contraction mode matches.
@@ -209,20 +206,17 @@ descent that stops a fraction of a millimetre short still leaves the accepted
 plan outside the physical circle. The hard safety gate is unchanged.
 
 `sweep` runs the nominal start pose plus the four ±1 mm corners and requires
-every run to pass. With the current footprint: `corridor` passes 5/5 for all
-three planners; `box/astar` passes 5/5; `box/dstar` passes 3/5 and `box/rrt`
-passes 3/5. Every miss is a `NoPath` status at a perturbed start (plus one
-`max_cycles` for `box/dstar`), never a clearance violation [FROM: Phase B
-measurement, current task]. The nominal pose is one of the five runs, so the
-full matrix above is the certified result and the sweep records start-pose
-sensitivity.
+every run to pass. With the current footprint all four scenarios pass 5/5 for
+A* and RRT, and `corridor`, `box` and `box_path` pass 5/5 for D*-Lite; 59 of 60
+sweep runs pass [FROM: Phase B measurement, current task].
 
-**Open robustness item — box sweeps 3/5.** `box/dstar` and `box/rrt` pass three
-of five starts; every miss is `NoPath` at a perturbed pose (plus one
-`max_cycles` for `box/dstar`), never a clearance violation. This is accepted as
-the new baseline: optimistic unknown/start-pose assumptions make those two
-runs start-sensitive. Whether 5/5 is required is left to the hardware team
-[FROM: user decision, current task].
+**Open robustness item — goal_near/dstar 4/5.** The `+0.001, +0.001` start
+fails at cycle 14 with `NoPath`/`LocalPlanBlocked`; it is not a clearance
+violation. A 1 mm start shift changes the snapped goal cell and the first
+local plan. This is accepted as a known robustness limitation: the nominal
+12/12 matrix above is the certification baseline, and the hardware team will
+test the floor and report back if the goal-snap logic needs adjustment [FROM:
+Phase C decision].
 
 ## TEB option diagnostic
 
